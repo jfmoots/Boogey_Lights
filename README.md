@@ -148,6 +148,11 @@ claiming to have read the controller.
 
 ---
 
+## Version 1.1.8
+
+RGB acknowledgments, effect speed, custom color rotation, and opt-in white
+controls. See the [release notes](RELEASE_NOTES_v1.1.8.md).
+
 ## GEN2 color controls
 
 The controller acknowledges RGB commands. This confirms the command result.
