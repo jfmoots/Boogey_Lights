@@ -6,11 +6,11 @@ set_effect_speed:
   fields:
     speed:
       required: true
-      example: 24
+      example: 4
       selector:
         number:
           min: 0
-          max: 255
+          max: 9
           mode: slider
 
 set_color_rotation:
@@ -35,7 +35,7 @@ set_color_rotation:
       selector:
         number:
           min: 0
-          max: 255
+          max: 9
           mode: slider
     brightness:
       selector:
@@ -62,9 +62,9 @@ set_white_output:
           max: 255
           mode: slider
     mix:
-      default: 128
+      default: 5
       selector:
         number:
           min: 0
-          max: 255
+          max: 9
           mode: slider

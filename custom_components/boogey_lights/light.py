@@ -32,6 +32,7 @@ from .const import (
     CHANNEL_ALL,
     CONF_ZONE_1_NAME,
     CONF_ZONE_2_NAME,
+    CONTROL_LEVEL_MAX,
     DOMAIN,
     EFFECT_NAMES,
     EFFECTS,
@@ -411,7 +412,7 @@ class BoogeyLight(LightEntity, RestoreEntity):
             self._state.brightness = int(brightness)
 
         speed = attrs.get("effect_speed")
-        if isinstance(speed, int) and 0 <= speed <= 255:
+        if isinstance(speed, int) and 0 <= speed <= CONTROL_LEVEL_MAX:
             self._state.speed = speed
 
         colors = attrs.get("rotation_colors")

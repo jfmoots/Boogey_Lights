@@ -214,21 +214,21 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rotation_serializes_custom_palette_and_speed(self) -> None:
         await self.client.update_rgb_transaction(
-            channel=2, red=0, green=0, blue=0, brightness=55, effect=8, speed=24,
+            channel=2, red=0, green=0, blue=0, brightness=55, effect=8, speed=4,
             rotation_colors=((255, 0, 0), (255, 255, 255), (0, 100, 25)),
         )
         packet = b"".join(self.link.writes)
         self.assertEqual(
-            packet[7:21], bytes([2, 8, 3, 24, 55, 255, 0, 0, 255, 255, 255, 0, 100, 25])
+            packet[7:21], bytes([2, 8, 3, 4, 55, 255, 0, 0, 255, 255, 255, 0, 100, 25])
         )
 
     async def test_white_output_and_normal_off_use_dedicated_actions_when_enabled(self) -> None:
         self.client.white_outputs = True
         self.client._master_power = True
         await self.client.set_white_output(
-            channel=1, enabled=True, brightness=50, mix=25, zone_1_on=False, zone_2_on=False,
+            channel=1, enabled=True, brightness=50, mix=5, zone_1_on=False, zone_2_on=False,
         )
-        self.assertEqual(self.link.writes[0][5:12], bytes([2, 5, 1, 1, 25, 50, 0]))
+        self.assertEqual(self.link.writes[0][5:12], bytes([2, 5, 1, 1, 5, 50, 0]))
         await self.client.turn_off_transaction(channel=1)
         self.assertEqual(self.system_actions(), [0x51, 0x20, 0x50])
 
@@ -268,17 +268,17 @@ class ColorControlTests(unittest.IsolatedAsyncioTestCase):
         coordinator.states[CHANNEL_1].red = 10
         coordinator.states[CHANNEL_2].red = 20
 
-        await all_zones.async_set_effect_speed(speed=28)
+        await all_zones.async_set_effect_speed(speed=6)
 
         self.assertEqual([(call["channel"], call["red"], call["speed"]) for call in calls],
-                         [(CHANNEL_1, 10, 28), (CHANNEL_2, 20, 28)])
+                         [(CHANNEL_1, 10, 6), (CHANNEL_2, 20, 6)])
 
     async def test_speed_on_off_zone_only_saves_settings(self) -> None:
         coordinator = BoogeyCoordinator(types.SimpleNamespace())
         light = BoogeyLight(coordinator, "test", "Passenger", CHANNEL_1, "passenger")
-        await light.async_set_effect_speed(speed=42)
+        await light.async_set_effect_speed(speed=7)
         self.assertFalse(light.is_on)
-        self.assertEqual(light.extra_state_attributes["effect_speed"], 42)
+        self.assertEqual(light.extra_state_attributes["effect_speed"], 7)
 
     async def test_steady_color_exits_rotation(self) -> None:
         calls = []
@@ -291,7 +291,7 @@ class ColorControlTests(unittest.IsolatedAsyncioTestCase):
         ))
         light = BoogeyLight(coordinator, "test", "Passenger", CHANNEL_1, "passenger")
         await light.async_set_color_rotation(
-            colors=[[255, 0, 0], [255, 255, 255]], mode="Custom Color Rolling", speed=24,
+            colors=[[255, 0, 0], [255, 255, 255]], mode="Custom Color Rolling", speed=4,
         )
         self.assertEqual(light.extra_state_attributes["rotation_colors"],
                          ((255, 0, 0), (255, 255, 255)))

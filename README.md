@@ -154,14 +154,14 @@ The controller acknowledges RGB commands. This confirms the command result.
 The integration retains commanded state, including effect speed and rotation
 colors, for subsequent operations.
 
-- `boogey_lights.set_effect_speed` sets an effect speed from 0 to 255. It stores
+- `boogey_lights.set_effect_speed` sets an effect speed from 0 to 9. It stores
   the speed for a zone that is off. Targeting All applies the speed to each
   side with its own current colors.
 - `boogey_lights.set_color_rotation` sends two or three RGB triplets to the
   controller. It supports **Custom Color Rolling** and **Custom Color
   Breathing**. Set the light effect to **Steady** to leave rotation.
 - `boogey_lights.set_white_output` controls the controller's dedicated white
-  outputs with brightness and raw mix. Enable **Dedicated white outputs** in
+  outputs with brightness and raw mix from 0 to 9. Enable **Dedicated white outputs** in
   integration options only after confirming compatible wiring. Normal OFF
   then disables both RGB and white outputs for the requested zone.
 
@@ -177,7 +177,7 @@ data:
     - [255, 0, 0]
     - [255, 255, 255]
   mode: Custom Color Rolling
-  speed: 24
+  speed: 4
   brightness: 70
 ```
 
