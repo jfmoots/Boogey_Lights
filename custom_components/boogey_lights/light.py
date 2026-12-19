@@ -16,6 +16,7 @@ from homeassistant.components.light import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
@@ -34,6 +35,7 @@ from .const import (
     DOMAIN,
     EFFECT_NAMES,
     EFFECTS,
+    ROTATION_EFFECTS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -136,6 +138,7 @@ class BoogeyCoordinator:
         target.brightness = source.brightness
         target.effect = source.effect
         target.speed = source.speed
+        target.rotation_colors = source.rotation_colors
 
     async def _execute(self, operation) -> None:
         """Finish an active operation AND its state commit before cancellation.
@@ -183,7 +186,7 @@ class BoogeyCoordinator:
         task.result()
 
     async def async_apply(
-        self, channel: int, changes: dict, *, normalize: bool = False
+        self, channel: int, changes: dict, *, normalize: bool = False, settings_only: bool = False
     ) -> None:
         generation = self._generation[channel]
         changes = dict(changes)
@@ -192,6 +195,17 @@ class BoogeyCoordinator:
             if generation != self._generation[channel]:
                 return  # An OFF superseded this queued scene/color command.
             target = replace(self.states[channel], **changes)
+            if settings_only and (channel == CHANNEL_ALL or not self.is_on(channel)):
+                self._copy_rgb_state(target, self.states[channel])
+                self.notify()
+                return
+            rotation_colors = (
+                target.rotation_colors if target.effect in ROTATION_EFFECTS.values() else ()
+            )
+            if target.effect in ROTATION_EFFECTS.values():
+                if not rotation_colors:
+                    raise ServiceValidationError("Choose two or three colors using Set color rotation first")
+                target.red, target.green, target.blue = rotation_colors[0]
             args = dict(
                 channel=channel,
                 red=target.red,
@@ -200,6 +214,7 @@ class BoogeyCoordinator:
                 brightness=target.brightness,
                 effect=target.effect,
                 speed=target.speed,
+                rotation_colors=rotation_colors,
             )
             affected = (
                 (CHANNEL_1, CHANNEL_2, CHANNEL_ALL)
@@ -253,6 +268,20 @@ class BoogeyCoordinator:
     async def async_update_rgb(self, channel: int) -> None:
         await self.async_apply(channel, {})
 
+    async def async_set_white_output(
+        self, channel: int, *, enabled: bool, brightness: int, mix: int
+    ) -> None:
+        generation = self._generation[channel]
+
+        async def operation():
+            if generation == self._generation[channel]:
+                await self.client.set_white_output(
+                    channel=channel, enabled=enabled, brightness=brightness, mix=mix,
+                    zone_1_on=self.is_on(CHANNEL_1), zone_2_on=self.is_on(CHANNEL_2),
+                )
+
+        await self._execute(operation)
+
     async def async_turn_off(self, channel: int) -> None:
         self.cancel_pending(channel)
         # Invalidate queued ONs for every target that overlaps this OFF.
@@ -296,7 +325,6 @@ class BoogeyLight(LightEntity, RestoreEntity):
     _attr_has_entity_name = False
     _attr_supported_color_modes = {ColorMode.RGB}
     _attr_color_mode = ColorMode.RGB
-    _attr_effect_list = EFFECT_NAMES
     _attr_supported_features = LightEntityFeature.EFFECT
 
     def __init__(
@@ -319,11 +347,16 @@ class BoogeyLight(LightEntity, RestoreEntity):
 
     @property
     def extra_state_attributes(self):
-        return {
+        attrs = {
             "command_confirmed": self._coordinator.command_confirmed[self._channel],
             "last_transport_error": self._coordinator.last_error,
             "last_successful_command": self._coordinator.last_success,
+            "effect_speed": self._state.speed,
+            "rotation_colors": self._state.rotation_colors,
         }
+        if not self.is_on:
+            attrs.update(saved_rgb=self.rgb_color, saved_brightness=self.brightness, saved_effect=self.effect)
+        return attrs
 
     @property
     def is_on(self) -> bool:
@@ -336,6 +369,12 @@ class BoogeyLight(LightEntity, RestoreEntity):
     @property
     def rgb_color(self) -> tuple[int, int, int]:
         return (self._state.red, self._state.green, self._state.blue)
+
+    @property
+    def effect_list(self) -> list[str]:
+        if self._state.rotation_colors:
+            return [*EFFECT_NAMES, *ROTATION_EFFECTS]
+        return EFFECT_NAMES
 
     @property
     def effect(self) -> str | None:
@@ -361,18 +400,31 @@ class BoogeyLight(LightEntity, RestoreEntity):
             self._state.is_on = last_state.state == "on"
 
         attrs = last_state.attributes
-        rgb = attrs.get("rgb_color")
+        rgb = attrs.get("rgb_color") or attrs.get("saved_rgb")
         if isinstance(rgb, (list, tuple)) and len(rgb) == 3:
             self._state.red = int(rgb[0])
             self._state.green = int(rgb[1])
             self._state.blue = int(rgb[2])
 
-        brightness = attrs.get("brightness")
+        brightness = attrs.get("brightness") or attrs.get("saved_brightness")
         if brightness is not None:
             self._state.brightness = int(brightness)
 
-        effect = attrs.get("effect")
-        if effect in EFFECTS:
+        speed = attrs.get("effect_speed")
+        if isinstance(speed, int) and 0 <= speed <= 255:
+            self._state.speed = speed
+
+        colors = attrs.get("rotation_colors")
+        if (
+            isinstance(colors, (list, tuple)) and len(colors) in (2, 3)
+            and all(isinstance(color, (list, tuple)) and len(color) == 3
+                    and all(isinstance(value, int) and 0 <= value <= 255 for value in color)
+                    for color in colors)
+        ):
+            self._state.rotation_colors = tuple(tuple(color) for color in colors)
+
+        effect = attrs.get("effect") or attrs.get("saved_effect")
+        if effect in self.effect_list:
             self._state.effect = EFFECTS[effect]
 
     async def async_will_remove_from_hass(self) -> None:
@@ -422,6 +474,10 @@ class BoogeyLight(LightEntity, RestoreEntity):
             changes["brightness"] = max(1, int(kwargs[ATTR_BRIGHTNESS]))
         if ATTR_EFFECT in kwargs:
             changes["effect"] = EFFECTS.get(kwargs[ATTR_EFFECT], 1)
+        elif ATTR_RGB_COLOR in kwargs and self._state.effect in ROTATION_EFFECTS.values():
+            changes["effect"] = EFFECTS["Steady"]
+        if "effect" in changes and changes["effect"] not in ROTATION_EFFECTS.values():
+            changes["rotation_colors"] = ()
         if not self.is_on or not kwargs or ATTR_EFFECT in kwargs:
             # Merge pending slider fields into this explicit request, without
             # ever changing the successfully sent state before completion.
@@ -435,3 +491,39 @@ class BoogeyLight(LightEntity, RestoreEntity):
 
     async def async_turn_off(self, **kwargs) -> None:
         await self._coordinator.async_turn_off(self._channel)
+
+    async def async_set_effect_speed(self, *, speed: int) -> None:
+        if self._channel == CHANNEL_ALL:
+            for entity in self._coordinator.entities:
+                if entity._channel != CHANNEL_ALL:
+                    await entity.async_set_effect_speed(speed=speed)
+            await self._coordinator.async_apply(CHANNEL_ALL, {"speed": speed}, settings_only=True)
+            return
+
+        changes = {**self._pending_rgb_changes, "speed": speed}
+        self._cancel_pending_rgb()
+        await self._coordinator.async_apply(self._channel, changes, settings_only=True)
+
+    async def async_set_color_rotation(
+        self, *, colors: list[list[int]], mode: str, speed: int | None = None,
+        brightness: int | None = None,
+    ) -> None:
+        changes = {
+            "rotation_colors": tuple(tuple(color) for color in colors),
+            "effect": ROTATION_EFFECTS[mode],
+        }
+        if speed is not None:
+            changes["speed"] = speed
+        if brightness is not None:
+            changes["brightness"] = brightness
+        self._coordinator.cancel_pending(self._channel)
+        await self._coordinator.async_apply(self._channel, changes)
+
+    async def async_set_white_output(self, *, enabled: bool, brightness: int, mix: int) -> None:
+        if not self._coordinator.client.white_outputs:
+            raise ServiceValidationError(
+                "Enable dedicated white outputs in the Boogey Lights options after verifying the wiring"
+            )
+        await self._coordinator.async_set_white_output(
+            self._channel, enabled=enabled, brightness=brightness, mix=mix
+        )

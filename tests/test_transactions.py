@@ -17,6 +17,7 @@ bleak_exc.BleakError = type("BleakError", (Exception,), {})
 sys.modules.setdefault("bleak.exc", bleak_exc)
 ha_exceptions = types.ModuleType("homeassistant.exceptions")
 ha_exceptions.HomeAssistantError = type("HomeAssistantError", (Exception,), {})
+ha_exceptions.ServiceValidationError = type("ServiceValidationError", (Exception,), {})
 sys.modules.setdefault("homeassistant.exceptions", ha_exceptions)
 
 retry = types.ModuleType("bleak_retry_connector")
@@ -60,7 +61,7 @@ sys.modules.setdefault("homeassistant.helpers.restore_state", restore_state)
 from custom_components.boogey_lights import boogey  # noqa: E402
 from custom_components.boogey_lights.boogey import BoogeyClient  # noqa: E402
 from custom_components.boogey_lights.const import CHANNEL_1, CHANNEL_2, HEADER, NOTIFY_UUID, TAIL, WRITE_UUID  # noqa: E402
-from custom_components.boogey_lights.light import BoogeyCoordinator  # noqa: E402
+from custom_components.boogey_lights.light import BoogeyCoordinator, BoogeyLight  # noqa: E402
 
 
 class _FakeHass:
@@ -76,6 +77,8 @@ class _FakeBleakClient:
         self.notifications = None
         self.writes: list[bytes] = []
         self.results: list[int | None] = []
+        self.rgb_results: list[int | None] = []
+        self._rgb_partial = False
 
     async def start_notify(self, uuid, callback) -> None:
         assert uuid == NOTIFY_UUID
@@ -85,11 +88,21 @@ class _FakeBleakClient:
         assert uuid == WRITE_UUID and response
         self.writes.append(data)
         await asyncio.sleep(0)
-        if not data.startswith(HEADER) or data[5] != boogey.CMD_SYSTEM:
+        if self._rgb_partial:
+            self._rgb_partial = False
+            cmd = boogey.CMD_RGB
+            outcomes = self.rgb_results
+        elif data.startswith(HEADER) and data[5] == boogey.CMD_RGB:
+            self._rgb_partial = True
             return
-        result = self.results.pop(0) if self.results else 1
+        elif data.startswith(HEADER) and data[5] == boogey.CMD_SYSTEM:
+            cmd = boogey.CMD_SYSTEM
+            outcomes = self.results
+        else:
+            return
+        result = outcomes.pop(0) if outcomes else 1
         if result is not None:
-            reply = HEADER + bytes([1, boogey.CMD_SYSTEM]) + result.to_bytes(2, "big") + TAIL
+            reply = HEADER + bytes([1, cmd]) + result.to_bytes(2, "big") + TAIL
             self.notifications(None, bytearray(reply[:5]))
             self.notifications(None, bytearray(reply[5:]))
 
@@ -167,11 +180,57 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.system_actions(), [0x11, 0x20, 0x31, 0x30])
         self.assertEqual([len(data) for data in self.link.writes], [19, 19, 19, 20, 8, 19])
 
-    async def test_rgb_update_splits_one_frame_without_requiring_ack(self) -> None:
+    async def test_rgb_update_splits_one_frame_and_waits_for_rgb_ack(self) -> None:
         settings = dict(channel=1, red=255, green=0, blue=0, brightness=255)
         await self.client.update_rgb_transaction(**settings)
         self.assertEqual([len(data) for data in self.link.writes], [20, 8])
         self.assertEqual(b"".join(self.link.writes), boogey.rgb_packet(**settings))
+
+    async def test_rgb_does_not_accept_unrelated_system_ack(self) -> None:
+        self.link.rgb_results = [None]
+        task = asyncio.create_task(self.client.update_rgb_transaction(
+            channel=1, red=1, green=2, blue=3, brightness=4,
+        ))
+        async with asyncio.timeout(1):
+            while len(self.link.writes) < 2:
+                await asyncio.sleep(0)
+        self.client._receive_notification(
+            bytearray(HEADER + bytes([1, boogey.CMD_SYSTEM, 0, 1]) + TAIL)
+        )
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        self.client._receive_notification(
+            bytearray(HEADER + bytes([1, boogey.CMD_RGB, 0, 1]) + TAIL)
+        )
+        await task
+
+    async def test_rgb_rejection_does_not_mark_packet_as_delivered(self) -> None:
+        self.link.rgb_results = [0]
+        with self.assertRaisesRegex(boogey.BoogeyCommandRejected, "RGB ch=1"):
+            await self.client.update_rgb_transaction(
+                channel=1, red=1, green=2, blue=3, brightness=4,
+            )
+        self.assertEqual(self.client._rgb_packets, {})
+
+    async def test_rotation_serializes_custom_palette_and_speed(self) -> None:
+        await self.client.update_rgb_transaction(
+            channel=2, red=0, green=0, blue=0, brightness=55, effect=8, speed=24,
+            rotation_colors=((255, 0, 0), (255, 255, 255), (0, 100, 25)),
+        )
+        packet = b"".join(self.link.writes)
+        self.assertEqual(
+            packet[7:21], bytes([2, 8, 3, 24, 55, 255, 0, 0, 255, 255, 255, 0, 100, 25])
+        )
+
+    async def test_white_output_and_normal_off_use_dedicated_actions_when_enabled(self) -> None:
+        self.client.white_outputs = True
+        self.client._master_power = True
+        await self.client.set_white_output(
+            channel=1, enabled=True, brightness=50, mix=25, zone_1_on=False, zone_2_on=False,
+        )
+        self.assertEqual(self.link.writes[0][5:12], bytes([2, 5, 1, 1, 25, 50, 0]))
+        await self.client.turn_off_transaction(channel=1)
+        self.assertEqual(self.system_actions(), [0x51, 0x20, 0x50])
 
 
 class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
@@ -191,6 +250,55 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.calls[0]["zone_2_on"])
         self.assertTrue(client.calls[1]["zone_1_on"])
         self.assertTrue(client.calls[1]["zone_2_on"])
+
+
+class ColorControlTests(unittest.IsolatedAsyncioTestCase):
+    async def test_set_all_speeds_preserves_each_zones_color(self) -> None:
+        calls = []
+
+        async def update(**kwargs):
+            calls.append(kwargs)
+
+        coordinator = BoogeyCoordinator(types.SimpleNamespace(update_rgb_transaction=update))
+        all_zones = BoogeyLight(coordinator, "test", "All", 0, "all")
+        for channel in (CHANNEL_1, CHANNEL_2):
+            BoogeyLight(coordinator, "test", f"Zone {channel}", channel, str(channel))
+            coordinator.states[channel].is_on = True
+            coordinator.command_confirmed[channel] = True
+        coordinator.states[CHANNEL_1].red = 10
+        coordinator.states[CHANNEL_2].red = 20
+
+        await all_zones.async_set_effect_speed(speed=28)
+
+        self.assertEqual([(call["channel"], call["red"], call["speed"]) for call in calls],
+                         [(CHANNEL_1, 10, 28), (CHANNEL_2, 20, 28)])
+
+    async def test_speed_on_off_zone_only_saves_settings(self) -> None:
+        coordinator = BoogeyCoordinator(types.SimpleNamespace())
+        light = BoogeyLight(coordinator, "test", "Passenger", CHANNEL_1, "passenger")
+        await light.async_set_effect_speed(speed=42)
+        self.assertFalse(light.is_on)
+        self.assertEqual(light.extra_state_attributes["effect_speed"], 42)
+
+    async def test_steady_color_exits_rotation(self) -> None:
+        calls = []
+
+        async def send(**kwargs):
+            calls.append(kwargs)
+
+        coordinator = BoogeyCoordinator(types.SimpleNamespace(
+            turn_on_transaction=send, update_rgb_transaction=send,
+        ))
+        light = BoogeyLight(coordinator, "test", "Passenger", CHANNEL_1, "passenger")
+        await light.async_set_color_rotation(
+            colors=[[255, 0, 0], [255, 255, 255]], mode="Custom Color Rolling", speed=24,
+        )
+        self.assertEqual(light.extra_state_attributes["rotation_colors"],
+                         ((255, 0, 0), (255, 255, 255)))
+        await light.async_turn_on(effect="Steady", rgb_color=[5, 10, 20])
+        self.assertEqual(light.rgb_color, (5, 10, 20))
+        self.assertEqual(calls[-1]["rotation_colors"], ())
+        self.assertEqual(calls[-1]["effect"], 1)
 
 
 class IdleDisconnectTests(unittest.IsolatedAsyncioTestCase):

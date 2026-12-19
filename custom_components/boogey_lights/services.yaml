@@ -1,0 +1,70 @@
+set_effect_speed:
+  target:
+    entity:
+      integration: boogey_lights
+      domain: light
+  fields:
+    speed:
+      required: true
+      example: 24
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: slider
+
+set_color_rotation:
+  target:
+    entity:
+      integration: boogey_lights
+      domain: light
+  fields:
+    colors:
+      required: true
+      example: [[255, 0, 0], [255, 255, 255]]
+      selector:
+        object:
+    mode:
+      default: Custom Color Rolling
+      selector:
+        select:
+          options:
+            - Custom Color Rolling
+            - Custom Color Breathing
+    speed:
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: slider
+    brightness:
+      selector:
+        number:
+          min: 1
+          max: 255
+          mode: slider
+
+set_white_output:
+  target:
+    entity:
+      integration: boogey_lights
+      domain: light
+  fields:
+    enabled:
+      required: true
+      selector:
+        boolean:
+    brightness:
+      default: 128
+      selector:
+        number:
+          min: 1
+          max: 255
+          mode: slider
+    mix:
+      default: 128
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: slider

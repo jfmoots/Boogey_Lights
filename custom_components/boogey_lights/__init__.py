@@ -4,14 +4,23 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .boogey import BoogeyClient
-from .const import CONF_ADDRESS, DOMAIN
+from .const import CONF_ADDRESS, CONF_WHITE_OUTPUTS, DOMAIN
 
 PLATFORMS = ["light"]
 
 
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    from .services import async_setup_services
+
+    async_setup_services(hass)
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
-    client = BoogeyClient(hass, entry.data[CONF_ADDRESS])
+    client = BoogeyClient(
+        hass, entry.data[CONF_ADDRESS], white_outputs=entry.options.get(CONF_WHITE_OUTPUTS, False)
+    )
     hass.data[DOMAIN][entry.entry_id] = client
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     client.async_start()

@@ -14,7 +14,7 @@ from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import CMD_RGB, CMD_SYSTEM, HEADER, NOTIFY_UUID, TAIL, WRITE_UUID
+from .const import CMD_RGB, CMD_SYSTEM, CMD_WHITE, HEADER, NOTIFY_UUID, TAIL, WRITE_UUID
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -116,26 +116,24 @@ def rgb_packet(
     brightness: int,
     effect: int = 1,
     speed: int = 0,
+    rotation_colors: tuple[tuple[int, int, int], ...] = (),
 ) -> bytes:
-    payload = bytes(
-        [
-            channel & 0xFF,
-            effect & 0xFF,
-            0x01,  # number of RGB colors for normal RGB mode
-            _clamp_byte(speed),
-            _clamp_byte(brightness),
-            _clamp_byte(red),
-            _clamp_byte(green),
-            _clamp_byte(blue),
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-        ]
-    )
+    colors = rotation_colors or ((red, green, blue),)
+    padded = colors + ((0, 0, 0),) * (3 - len(colors))
+    payload = bytes([
+        channel, effect, len(colors), _clamp_byte(speed), _clamp_byte(brightness),
+        *(_clamp_byte(component) for color in padded for component in color),
+    ])
     return build_packet(CMD_RGB, payload)
+
+
+def white_enable_action(channel: int, on: bool) -> int:
+    return {0: 0x70, 1: 0x50, 2: 0x60}[channel] + int(on)
+
+
+def white_packet(channel: int, brightness: int, mix: int) -> bytes:
+    # The app uses mode 1 for steady white. Mix is the raw hardware scale.
+    return build_packet(CMD_WHITE, bytes([channel, 1, mix, brightness, 0]))
 
 
 @dataclass
@@ -147,6 +145,7 @@ class BoogeyState:
     brightness: int = 255
     effect: int = 1
     speed: int = 0
+    rotation_colors: tuple[tuple[int, int, int], ...] = ()
 
 
 class BoogeyCommunicationError(HomeAssistantError):
@@ -164,12 +163,13 @@ class BoogeyClient:
     spinning/timeouts on the first command. The connection is released after
     a short idle period so the controller is not pinned to a stale BLE session.
 
-    System commands complete on a controller notification.
+    System and RGB commands complete on a controller notification.
     """
 
-    def __init__(self, hass: HomeAssistant, address: str) -> None:
+    def __init__(self, hass: HomeAssistant, address: str, *, white_outputs: bool = False) -> None:
         self.hass = hass
         self.address = address
+        self.white_outputs = white_outputs
         self._lock = asyncio.Lock()
         self._client: BleakClient | None = None
         self._idle_disconnect_task: asyncio.Task | None = None
@@ -180,7 +180,7 @@ class BoogeyClient:
         self._master_power: bool | None = None
         self._rgb_packets: dict[int, bytes] = {}
         self._notification_buffer = bytearray()
-        self._system_reply: asyncio.Future[int] | None = None
+        self._reply: tuple[int, asyncio.Future[int]] | None = None
 
     def async_start(self) -> None:
         """Start a best-effort background BLE connection.
@@ -343,9 +343,11 @@ class BoogeyClient:
             result = int.from_bytes(buffer[6:8], "big")
             del buffer[:ACK_FRAME_SIZE]
             _LOGGER.debug("Boogey RX command=0x%02X result=%s", command, result)
-            reply = self._system_reply
-            if command == CMD_SYSTEM and reply is not None and not reply.done():
-                reply.set_result(result)
+            pending = self._reply
+            if pending is not None:
+                expected_command, reply = pending
+                if command == expected_command and not reply.done():
+                    reply.set_result(result)
 
     async def _disconnect(
         self, deadline: float | None = None, *, reason: str = "cleanup"
@@ -406,9 +408,10 @@ class BoogeyClient:
         # A reply identifies the command family, so we serialize sends and
         # reconnect after a timeout before issuing another command.
         reply = None
-        if packet[5] == CMD_SYSTEM:
+        command = packet[5]
+        if command in (CMD_SYSTEM, CMD_RGB):
             reply = asyncio.get_running_loop().create_future()
-            self._system_reply = reply
+            self._reply = (command, reply)
         _LOGGER.debug(
             "Boogey TX address=%s label=%s packet=%s", self.address, label, hexstr(packet)
         )
@@ -429,7 +432,7 @@ class BoogeyClient:
                 f"Boogey timed out writing or acknowledging {label}"
             ) from err
         finally:
-            self._system_reply = None
+            self._reply = None
             if reply is not None:
                 reply.cancel()
 
@@ -530,10 +533,12 @@ class BoogeyClient:
         speed: int = 0,
         zone_1_on: bool = False,
         zone_2_on: bool = False,
+        rotation_colors: tuple[tuple[int, int, int], ...] = (),
     ) -> None:
         packet = rgb_packet(
             channel=channel, red=red, green=green, blue=blue,
             brightness=brightness, effect=effect, speed=speed,
+            rotation_colors=rotation_colors,
         )
 
         async def operation(client: BleakClient, deadline: float) -> None:
@@ -566,10 +571,12 @@ class BoogeyClient:
         brightness: int,
         effect: int = 1,
         speed: int = 0,
+        rotation_colors: tuple[tuple[int, int, int], ...] = (),
     ) -> None:
         packet = rgb_packet(
             channel=channel, red=red, green=green, blue=blue,
             brightness=brightness, effect=effect, speed=speed,
+            rotation_colors=rotation_colors,
         )
 
         async def operation(client: BleakClient, deadline: float) -> None:
@@ -585,5 +592,28 @@ class BoogeyClient:
                 if channel != 0:
                     raise
                 await self._send_system(client, 0x10, deadline)
+                return
+            if self.white_outputs:
+                await self._send_system(client, white_enable_action(channel, False), deadline)
 
         await self._run_transaction(f"TURN_OFF ch={channel}", operation)
+
+    async def set_white_output(
+        self, *, channel: int, enabled: bool, brightness: int, mix: int,
+        zone_1_on: bool, zone_2_on: bool,
+    ) -> None:
+        async def operation(client: BleakClient, deadline: float) -> None:
+            if enabled:
+                if self._master_power is not True:
+                    await self._send_system(client, 0x11, deadline)
+                    for zone, on in ((1, zone_1_on), (2, zone_2_on)):
+                        await asyncio.sleep(INTER_PACKET_DELAY_SECONDS)
+                        await self._send_system(client, rgb_enable_action(zone, on), deadline)
+                    await asyncio.sleep(INTER_PACKET_DELAY_SECONDS)
+                await self._send(
+                    client, f"white ch={channel}", white_packet(channel, brightness, mix), deadline
+                )
+                await asyncio.sleep(INTER_PACKET_DELAY_SECONDS)
+            await self._send_system(client, white_enable_action(channel, enabled), deadline)
+
+        await self._run_transaction(f"WHITE ch={channel} enabled={enabled}", operation)

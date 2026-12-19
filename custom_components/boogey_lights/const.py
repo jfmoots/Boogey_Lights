@@ -6,6 +6,7 @@ CONF_ZONE_1_NAME = "zone_1_name"
 CONF_ZONE_2_NAME = "zone_2_name"
 CONF_DEVICE_NAME = "device_name"
 CONF_SELECTION = "selection"
+CONF_WHITE_OUTPUTS = "white_outputs"
 
 DEFAULT_NAME = "Boogey Lights"
 DEFAULT_ZONE_1_NAME = "Passenger Side"
@@ -18,6 +19,7 @@ HEADER = bytes.fromhex("24 6C 79 40")
 TAIL = bytes.fromhex("71 21")
 
 CMD_RGB = 0x01
+CMD_WHITE = 0x02
 CMD_SYSTEM = 0x12
 
 CHANNEL_ALL = 0
@@ -34,4 +36,6 @@ EFFECTS = {
     "7 Color Morphing": 7,
 }
 
-EFFECT_NAMES = list(EFFECTS.keys())
+EFFECT_NAMES = list(EFFECTS)
+ROTATION_EFFECTS = {"Custom Color Rolling": 8, "Custom Color Breathing": 9}
+EFFECTS.update(ROTATION_EFFECTS)

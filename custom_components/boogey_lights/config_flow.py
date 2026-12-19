@@ -13,6 +13,7 @@ from .const import (
     CONF_ADDRESS,
     CONF_DEVICE_NAME,
     CONF_SELECTION,
+    CONF_WHITE_OUTPUTS,
     CONF_ZONE_1_NAME,
     CONF_ZONE_2_NAME,
     DEFAULT_NAME,
@@ -28,6 +29,11 @@ MANUAL = "manual"
 
 class BoogeyLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return BoogeyLightsOptionsFlow()
 
     def __init__(self) -> None:
         self._discovered: dict[str, str] = {}
@@ -114,3 +120,18 @@ class BoogeyLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             }
         )
         return self.async_show_form(step_id="options", data_schema=schema, errors={})
+
+
+class BoogeyLightsOptionsFlow(config_entries.OptionsFlowWithReload):
+    async def async_step_init(self, user_input=None):
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema({
+                vol.Required(
+                    CONF_WHITE_OUTPUTS,
+                    default=self.config_entry.options.get(CONF_WHITE_OUTPUTS, False),
+                ): bool,
+            }),
+        )

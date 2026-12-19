@@ -30,5 +30,68 @@
     "abort": {
       "already_configured": "This Boogey Lights controller is already configured."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Boogey Lights options",
+        "data": {
+          "white_outputs": "Enable dedicated white outputs"
+        },
+        "description": "Enable this only after confirming dedicated white outputs are wired. Normal OFF will also turn off the white outputs. Turn white outputs off before disabling this option."
+      }
+    }
+  },
+  "services": {
+    "set_effect_speed": {
+      "name": "Set effect speed",
+      "description": "Set the controller speed for the effect on the targeted zones.",
+      "fields": {
+        "speed": {
+          "name": "Speed",
+          "description": "Controller effect speed, from 0 to 255."
+        }
+      }
+    },
+    "set_color_rotation": {
+      "name": "Set color rotation",
+      "description": "Run a two- or three-color effect on the controller.",
+      "fields": {
+        "colors": {
+          "name": "Colors",
+          "description": "A list of two or three RGB triplets."
+        },
+        "mode": {
+          "name": "Mode",
+          "description": "Choose rolling or breathing."
+        },
+        "speed": {
+          "name": "Speed",
+          "description": "Optional controller effect speed."
+        },
+        "brightness": {
+          "name": "Brightness",
+          "description": "Optional brightness, from 1 to 255."
+        }
+      }
+    },
+    "set_white_output": {
+      "name": "Set dedicated white output",
+      "description": "Control physically wired white outputs after enabling them in the integration options.",
+      "fields": {
+        "enabled": {
+          "name": "Enabled",
+          "description": "Turn the dedicated white output on or off."
+        },
+        "brightness": {
+          "name": "Brightness",
+          "description": "White output brightness, from 1 to 255."
+        },
+        "mix": {
+          "name": "White mix",
+          "description": "Raw controller mix between the white outputs, from 0 to 255."
+        }
+      }
+    }
   }
 }
