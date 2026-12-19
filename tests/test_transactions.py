@@ -59,7 +59,7 @@ sys.modules.setdefault("homeassistant.helpers.restore_state", restore_state)
 
 from custom_components.boogey_lights import boogey  # noqa: E402
 from custom_components.boogey_lights.boogey import BoogeyClient  # noqa: E402
-from custom_components.boogey_lights.const import CHANNEL_1, CHANNEL_2  # noqa: E402
+from custom_components.boogey_lights.const import CHANNEL_1, CHANNEL_2, HEADER, NOTIFY_UUID, TAIL, WRITE_UUID  # noqa: E402
 from custom_components.boogey_lights.light import BoogeyCoordinator  # noqa: E402
 
 
@@ -73,6 +73,25 @@ class _FakeBleakClient:
     def __init__(self) -> None:
         self.is_connected = True
         self.disconnect_calls = 0
+        self.notifications = None
+        self.writes: list[bytes] = []
+        self.results: list[int | None] = []
+
+    async def start_notify(self, uuid, callback) -> None:
+        assert uuid == NOTIFY_UUID
+        self.notifications = callback
+
+    async def write_gatt_char(self, uuid, data, *, response) -> None:
+        assert uuid == WRITE_UUID and response
+        self.writes.append(data)
+        await asyncio.sleep(0)
+        if not data.startswith(HEADER) or data[5] != boogey.CMD_SYSTEM:
+            return
+        result = self.results.pop(0) if self.results else 1
+        if result is not None:
+            reply = HEADER + bytes([1, boogey.CMD_SYSTEM]) + result.to_bytes(2, "big") + TAIL
+            self.notifications(None, bytearray(reply[:5]))
+            self.notifications(None, bytearray(reply[5:]))
 
     async def disconnect(self) -> None:
         self.disconnect_calls += 1
@@ -94,79 +113,65 @@ class _RecordingTransactionClient:
 
 class TransactionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        self.original_delay = boogey.INTER_PACKET_DELAY_SECONDS
         boogey.INTER_PACKET_DELAY_SECONDS = 0
         self.client = BoogeyClient(_FakeHass(), "test-controller")
-        self.labels: list[str] = []
+        self.link = _FakeBleakClient()
+        self.client._client = self.link
+        self.client._connected_monotonic = time.monotonic()
+        await self.link.start_notify(
+            NOTIFY_UUID, lambda _, data: self.client._receive_notification(data)
+        )
 
-        async def record(label: str, packet: bytes) -> None:
-            self.labels.append(label)
-            await asyncio.sleep(0)
+    async def asyncTearDown(self) -> None:
+        boogey.INTER_PACKET_DELAY_SECONDS = self.original_delay
+        await self.client.async_close()
 
-        self.client._write_packet = record
+    def system_actions(self) -> list[int]:
+        return [
+            data[7] for data in self.link.writes
+            if data.startswith(HEADER) and data[5] == boogey.CMD_SYSTEM
+        ]
 
     async def test_all_on_uses_native_all_commands(self) -> None:
-        await self.client.turn_on_transaction(
-            channel=0,
-            red=1,
-            green=2,
-            blue=3,
-            brightness=4,
-        )
-        self.assertEqual(
-            self.labels,
-            [
-                "POWER_ON",
-                "RGB_ON ch=0 action=0x41",
-                "RGB ch=0 normalized all state",
-            ],
-        )
+        await self.client.turn_on_transaction(channel=0, red=1, green=2, blue=3, brightness=4)
+        self.assertEqual(self.system_actions(), [0x11, 0x41])
+        self.assertEqual([len(data) for data in self.link.writes], [19, 19, 20, 8])
 
-    async def test_all_off_is_full_shutdown(self) -> None:
+    async def test_all_off_uses_one_acknowledged_native_action(self) -> None:
         await self.client.turn_off_transaction(channel=0)
-        self.assertEqual(
-            self.labels,
-            [
-                "RGB_OFF ch=0 action=0x40",
-                "RGB_OFF ch=1 action=0x20",
-                "RGB_OFF ch=2 action=0x30",
-                "POWER_OFF",
-            ],
-        )
+        self.assertEqual(self.system_actions(), [0x40])
+
+    async def test_all_off_falls_back_when_controller_rejects_native_action(self) -> None:
+        self.link.results = [0, 1]
+        await self.client.turn_off_transaction(channel=0)
+        self.assertEqual(self.system_actions(), [0x40, 0x10])
+
+    async def test_warm_on_uses_one_command_for_unchanged_settings(self) -> None:
+        settings = dict(channel=1, red=1, green=2, blue=3, brightness=4)
+        await self.client.turn_on_transaction(**settings)
+        self.link.writes.clear()
+        await self.client.turn_on_transaction(**settings)
+        self.assertEqual(self.system_actions(), [0x21])
+        self.assertEqual(len(self.link.writes), 1)
 
     async def test_operations_do_not_interleave(self) -> None:
         on = asyncio.create_task(
             self.client.turn_on_transaction(
-                channel=2,
-                red=1,
-                green=2,
-                blue=3,
-                brightness=4,
-                zone_2_on=True,
+                channel=2, red=1, green=2, blue=3, brightness=4, zone_2_on=True
             )
         )
         await asyncio.sleep(0)
         off = asyncio.create_task(self.client.turn_off_transaction(channel=2))
         await asyncio.gather(on, off)
-        self.assertEqual(
-            self.labels,
-            [
-                "POWER_ON",
-                "RGB_OFF ch=1 action=0x20",
-                "RGB_ON ch=2 action=0x31",
-                "RGB ch=2 normalized state",
-                "RGB_OFF ch=2 action=0x30",
-            ],
-        )
+        self.assertEqual(self.system_actions(), [0x11, 0x20, 0x31, 0x30])
+        self.assertEqual([len(data) for data in self.link.writes], [19, 19, 19, 20, 8, 19])
 
-    async def test_rgb_update_is_one_packet(self) -> None:
-        await self.client.update_rgb_transaction(
-            channel=1,
-            red=255,
-            green=0,
-            blue=0,
-            brightness=255,
-        )
-        self.assertEqual(self.labels, ["RGB ch=1 state update"])
+    async def test_rgb_update_splits_one_frame_without_requiring_ack(self) -> None:
+        settings = dict(channel=1, red=255, green=0, blue=0, brightness=255)
+        await self.client.update_rgb_transaction(**settings)
+        self.assertEqual([len(data) for data in self.link.writes], [20, 8])
+        self.assertEqual(b"".join(self.link.writes), boogey.rgb_packet(**settings))
 
 
 class CoordinatorTests(unittest.IsolatedAsyncioTestCase):

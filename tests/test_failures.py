@@ -52,41 +52,74 @@ class TransportFailures(unittest.IsolatedAsyncioTestCase):
                     channel=1, red=1, green=2, blue=3, brightness=100
                 )
 
+    def use_connected_client(self, connected):
+        self.client._client = connected
+        self.client._connected_monotonic = time.monotonic()
+        return connected
+
     async def test_whole_transaction_deadline_covers_multiple_packets(self):
-        sent = []
+        class Slow(support._FakeBleakClient):
+            async def write_gatt_char(self, uuid, data, *, response):
+                await asyncio.sleep(0.025)
+                await super().write_gatt_char(uuid, data, response=response)
 
-        async def slow(label, packet):
-            sent.append(label)
-            await asyncio.sleep(0.025)
-
-        self.client._write_packet = slow
+        link = self.use_connected_client(Slow())
+        await link.start_notify(
+            boogey.NOTIFY_UUID, lambda _, data: self.client._receive_notification(data)
+        )
         with (
             patch.object(boogey, "OPERATION_TIMEOUT_SECONDS", 0.04),
             patch.object(boogey, "INTER_PACKET_DELAY_SECONDS", 0),
         ):
             with self.assertRaises(HomeAssistantError):
-                await asyncio.wait_for(self.client.turn_off_transaction(channel=0), 0.3)
-        self.assertLess(len(sent), 4)
+                await asyncio.wait_for(
+                    self.client.turn_on_transaction(channel=0, red=1, green=2, blue=3, brightness=4),
+                    0.3,
+                )
+        self.assertEqual(len(link.writes), 1)
         self.assertTrue(self.client._needs_disconnect)
 
     async def test_transport_lock_wait_is_bounded(self):
-        await self.client._operation_lock.acquire()
-        try:
+        async with self.client._lock:
             with patch.object(boogey, "OPERATION_TIMEOUT_SECONDS", 0.02):
                 with self.assertRaises(HomeAssistantError):
                     await asyncio.wait_for(
                         self.client.turn_off_transaction(channel=0), 0.3
                     )
-        finally:
-            self.client._operation_lock.release()
 
     async def test_unexpected_programming_error_is_not_swallowed(self):
-        async def broken(label, packet):
-            raise ValueError("invalid packet")
+        class Broken(support._FakeBleakClient):
+            async def write_gatt_char(self, uuid, data, *, response):
+                raise ValueError("invalid packet")
 
-        self.client._write_packet = broken
+        self.use_connected_client(Broken())
         with self.assertRaisesRegex(ValueError, "invalid packet"):
             await self.client.turn_off_transaction(channel=0)
+
+    async def test_missing_ack_retries_on_a_fresh_connection(self):
+        first = self.use_connected_client(support._FakeBleakClient())
+        first.results = [None]
+        second = support._FakeBleakClient()
+        await first.start_notify(
+            boogey.NOTIFY_UUID, lambda _, data: self.client._receive_notification(data)
+        )
+
+        async def device(deadline):
+            return object()
+
+        async def connect(*args, **kwargs):
+            return second
+
+        self.client._get_ble_device = device
+        with (
+            patch.object(boogey, "ACK_TIMEOUT_SECONDS", 0.01),
+            patch.object(boogey, "establish_connection", connect),
+        ):
+            await self.client.turn_off_transaction(channel=1)
+
+        self.assertEqual(first.disconnect_calls, 1)
+        self.assertEqual(first.writes, second.writes)
+        self.assertEqual(first.writes[0][7], 0x20)
 
 
 class FakeTransport:

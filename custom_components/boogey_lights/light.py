@@ -206,10 +206,11 @@ class BoogeyCoordinator:
                 if channel == CHANNEL_ALL
                 else (channel, CHANNEL_ALL)
             )
-            for zone in affected:
-                self.command_confirmed[zone] = False
+            enable_target = (
+                normalize or not self.is_on(channel) or not self.command_confirmed[channel]
+            )
             try:
-                if normalize or not self.is_on(channel):
+                if enable_target:
                     await self.client.turn_on_transaction(
                         **args,
                         zone_1_on=channel in (CHANNEL_ALL, CHANNEL_1)
@@ -219,7 +220,10 @@ class BoogeyCoordinator:
                     )
                 else:
                     await self.client.update_rgb_transaction(**args)
-            except BaseException:
+            except (BoogeyCommunicationError, asyncio.CancelledError):
+                uncertain = self.command_confirmed if enable_target else affected
+                for zone in uncertain:
+                    self.command_confirmed[zone] = False
                 self.notify()
                 raise
             self._copy_rgb_state(target, self.states[channel])
@@ -343,7 +347,7 @@ class BoogeyLight(LightEntity, RestoreEntity):
     async def async_added_to_hass(self) -> None:
         """Restore the last HA-side state after restart.
 
-        The controller does not provide telemetry, so this only restores the
+        The controller reports command results. This restores the
         last state Home Assistant commanded. It prevents every restart from
         falling back to the default red/100% assumed state.
         """

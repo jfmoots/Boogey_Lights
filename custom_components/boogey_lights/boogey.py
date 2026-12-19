@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from bleak import BleakClient
@@ -13,7 +14,7 @@ from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import CMD_RGB, CMD_SYSTEM, HEADER, TAIL, WRITE_UUID
+from .const import CMD_RGB, CMD_SYSTEM, HEADER, NOTIFY_UUID, TAIL, WRITE_UUID
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,6 +39,9 @@ OPERATION_TIMEOUT_SECONDS = 50.0
 DISCONNECT_TIMEOUT_SECONDS = 5.0
 DISCOVERY_POLL_SECONDS = 1.0
 WRITE_ATTEMPTS = 3
+GATT_CHUNK_SIZE = 20
+ACK_TIMEOUT_SECONDS = 5.0
+ACK_FRAME_SIZE = 10
 # A successful GATT write only means the BLE packet was delivered. The GEN2
 # controller needs a short processing gap before the next system/RGB command.
 INTER_PACKET_DELAY_SECONDS = 0.25
@@ -149,6 +153,10 @@ class BoogeyCommunicationError(HomeAssistantError):
     """An expected transport failure that HA scripts may safely handle."""
 
 
+class BoogeyCommandRejected(BoogeyCommunicationError):
+    """The controller returned an unsuccessful command result."""
+
+
 class BoogeyClient:
     """Command client for Boogey Lights GEN2 controllers.
 
@@ -156,25 +164,23 @@ class BoogeyClient:
     spinning/timeouts on the first command. The connection is released after
     a short idle period so the controller is not pinned to a stale BLE session.
 
-    It uses the discovered per-zone RGB enable/disable system commands and
-    sends controller Power ON before enabling RGB during light turn_on. Power
-    OFF is intentionally not used for normal HA light turn_off.
+    System commands complete on a controller notification.
     """
 
     def __init__(self, hass: HomeAssistant, address: str) -> None:
         self.hass = hass
         self.address = address
         self._lock = asyncio.Lock()
-        # A light operation is a multi-packet controller transaction. Keep the
-        # whole sequence serialized so OFF cannot land between Power ON and a
-        # later RGB-enable packet from an older ON operation.
-        self._operation_lock = asyncio.Lock()
         self._client: BleakClient | None = None
         self._idle_disconnect_task: asyncio.Task | None = None
         self._startup_connect_task: asyncio.Task | None = None
         self._last_write_monotonic: float = 0.0
         self._connected_monotonic: float = 0.0
         self._needs_disconnect = False
+        self._master_power: bool | None = None
+        self._rgb_packets: dict[int, bytes] = {}
+        self._notification_buffer = bytearray()
+        self._system_reply: asyncio.Future[int] | None = None
 
     def async_start(self) -> None:
         """Start a best-effort background BLE connection.
@@ -191,8 +197,11 @@ class BoogeyClient:
     async def _startup_connect_worker(self) -> None:
         try:
             async with self._lock:
-                await self._ensure_connected()
-                self._schedule_idle_disconnect()
+                try:
+                    await self._ensure_connected()
+                except (BoogeyCommunicationError, BleakError, OSError, TimeoutError):
+                    await self._disconnect(reason="startup_failure")
+                    raise
             _LOGGER.info("Boogey startup BLE connection ready for %s", self.address)
         except Exception as err:  # noqa: BLE001
             # Do not fail integration setup if the controller is temporarily out
@@ -287,28 +296,63 @@ class BoogeyClient:
             )
         try:
             async with asyncio.timeout(remaining):
-                self._client = await establish_connection(
-                    BleakClient,
-                    ble_device,
-                    self.address,
-                )
+                client = await establish_connection(BleakClient, ble_device, self.address)
+                self._client = client
+                self._needs_disconnect = True
+                self._reset_protocol_state()
+
+                def receive_notification(_sender, data: bytearray) -> None:
+                    if self._client is client:
+                        self._receive_notification(data)
+
+                await client.start_notify(NOTIFY_UUID, receive_notification)
         except TimeoutError as err:
             raise BoogeyCommunicationError(
-                f"Boogey controller {self.address} did not connect within the bounded cold-connect window"
+                f"Boogey controller {self.address} did not connect and subscribe within the cold-connect window"
             ) from err
+        self._needs_disconnect = False
         self._connected_monotonic = time.monotonic()
+        self._schedule_idle_disconnect()
         _LOGGER.info(
             "Boogey connected address=%s elapsed=%.2fs",
             self.address,
             time.monotonic() - start,
         )
-        return self._client
+        return client
+
+    def _reset_protocol_state(self) -> None:
+        self._master_power = None
+        self._rgb_packets.clear()
+        self._notification_buffer.clear()
+
+    def _receive_notification(self, data: bytearray) -> None:
+        buffer = self._notification_buffer
+        buffer.extend(data)
+        while len(buffer) >= len(HEADER):
+            offset = buffer.find(HEADER)
+            if offset < 0:
+                del buffer[: -(len(HEADER) - 1)]
+                return
+            del buffer[:offset]
+            if len(buffer) < ACK_FRAME_SIZE:
+                return
+            if buffer[4] != 1 or buffer[8:10] != TAIL:
+                del buffer[0]
+                continue
+            command = buffer[5]
+            result = int.from_bytes(buffer[6:8], "big")
+            del buffer[:ACK_FRAME_SIZE]
+            _LOGGER.debug("Boogey RX command=0x%02X result=%s", command, result)
+            reply = self._system_reply
+            if command == CMD_SYSTEM and reply is not None and not reply.done():
+                reply.set_result(result)
 
     async def _disconnect(
         self, deadline: float | None = None, *, reason: str = "cleanup"
     ) -> None:
         client = self._client
         self._needs_disconnect = True
+        self._reset_protocol_state()
         if client is not None and client.is_connected:
             try:
                 remaining = DISCONNECT_TIMEOUT_SECONDS
@@ -344,7 +388,9 @@ class BoogeyClient:
         try:
             await asyncio.sleep(IDLE_DISCONNECT_SECONDS)
             async with self._lock:
-                idle_for = time.monotonic() - self._last_write_monotonic
+                idle_for = time.monotonic() - max(
+                    self._last_write_monotonic, self._connected_monotonic
+                )
                 if idle_for >= IDLE_DISCONNECT_SECONDS:
                     await self._disconnect(reason="idle")
         except asyncio.CancelledError:
@@ -354,79 +400,107 @@ class BoogeyClient:
                 "Boogey %s idle disconnect worker failed: %s", self.address, err
             )
 
-    async def _write_packet_locked(
-        self, label: str, packet: bytes, deadline: float
+    async def _send(
+        self, client: BleakClient, label: str, packet: bytes, deadline: float
     ) -> None:
-        client = await self._ensure_connected(deadline)
+        # A reply identifies the command family, so we serialize sends and
+        # reconnect after a timeout before issuing another command.
+        reply = None
+        if packet[5] == CMD_SYSTEM:
+            reply = asyncio.get_running_loop().create_future()
+            self._system_reply = reply
         _LOGGER.debug(
-            "Boogey TX label=%s address=%s packet=%s",
-            label,
-            self.address,
-            hexstr(packet),
+            "Boogey TX address=%s label=%s packet=%s", self.address, label, hexstr(packet)
         )
-        start = time.monotonic()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise BoogeyCommunicationError(
-                f"Boogey write deadline expired for {self.address} / {label}"
-            )
         try:
-            async with asyncio.timeout(remaining):
-                await client.write_gatt_char(WRITE_UUID, packet, response=True)
+            async with asyncio.timeout_at(deadline):
+                for offset in range(0, len(packet), GATT_CHUNK_SIZE):
+                    await client.write_gatt_char(
+                        WRITE_UUID, packet[offset : offset + GATT_CHUNK_SIZE], response=True
+                    )
+                if reply is not None:
+                    async with asyncio.timeout(ACK_TIMEOUT_SECONDS):
+                        result = await reply
+                    if result != 1:
+                        raise BoogeyCommandRejected(f"Boogey rejected {label} (result {result})")
+                    _LOGGER.info("Boogey controller acknowledged %s for %s", label, self.address)
         except TimeoutError as err:
             raise BoogeyCommunicationError(
-                f"Boogey GATT write timed out for {self.address} / {label}"
+                f"Boogey timed out writing or acknowledging {label}"
             ) from err
+        finally:
+            self._system_reply = None
+            if reply is not None:
+                reply.cancel()
+
         self._last_write_monotonic = time.monotonic()
-        _LOGGER.debug(
-            "Boogey TX complete label=%s elapsed=%.2fs",
-            label,
-            self._last_write_monotonic - start,
-        )
         self._schedule_idle_disconnect()
 
-    async def _write_packet(self, label: str, packet: bytes) -> None:
-        async with self._lock:
-            deadline = time.monotonic() + COLD_CONNECT_TIMEOUT_SECONDS
-            last_error: Exception | None = None
-            for attempt in range(1, WRITE_ATTEMPTS + 1):
-                try:
-                    await self._write_packet_locked(label, packet, deadline)
-                    return
-                except (
-                    BoogeyCommunicationError,
-                    BleakError,
-                    OSError,
-                    TimeoutError,
-                ) as err:
-                    last_error = err
-                    _LOGGER.warning(
-                        "Boogey write attempt %s failed for %s / %s: %s",
-                        attempt,
-                        self.address,
-                        label,
-                        err,
-                    )
-                    await self._disconnect(deadline, reason="write_failure")
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    await asyncio.sleep(min(0.25 * attempt, remaining))
+    async def _send_system(self, client: BleakClient, action: int, deadline: float) -> None:
+        await self._send(client, f"system action 0x{action:02X}", system_packet(action), deadline)
+        if action in (0x10, 0x11):
+            self._master_power = action == 0x11
 
-            assert last_error is not None
-            raise BoogeyCommunicationError(
-                f"Boogey write failed for {label}: {last_error}"
-            ) from last_error
+    async def _send_rgb(
+        self, client: BleakClient, channel: int, packet: bytes, deadline: float
+    ) -> None:
+        await self._send(client, f"RGB ch={channel}", packet, deadline)
+        if channel == 0:
+            self._rgb_packets.clear()
+        else:
+            self._rgb_packets.pop(0, None)
+        self._rgb_packets[channel] = packet
+
+    async def _run_transaction(
+        self, label: str, operation: Callable[[BleakClient, float], Awaitable[None]]
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + OPERATION_TIMEOUT_SECONDS
+        try:
+            async with asyncio.timeout_at(deadline):
+                async with self._lock:
+                    last_error: Exception | None = None
+                    for attempt in range(1, WRITE_ATTEMPTS + 1):
+                        try:
+                            client = await self._ensure_connected(
+                                min(deadline, loop.time() + COLD_CONNECT_TIMEOUT_SECONDS)
+                            )
+                            await operation(client, deadline)
+                            return
+                        except BoogeyCommandRejected:
+                            self._reset_protocol_state()
+                            raise
+                        except (BoogeyCommunicationError, BleakError, OSError, TimeoutError) as err:
+                            last_error = err
+                            self._needs_disconnect = True
+                            _LOGGER.warning(
+                                "Boogey %s attempt %s failed: %s", label, attempt, err
+                            )
+                            if attempt == WRITE_ATTEMPTS or deadline <= loop.time():
+                                break
+                            await self._disconnect(deadline, reason="transaction_failure")
+                            await asyncio.sleep(0.25 * attempt)
+                    raise BoogeyCommunicationError(
+                        f"Boogey {label} failed: {last_error}"
+                    ) from last_error
+        except TimeoutError as err:
+            self._needs_disconnect = True
+            raise BoogeyCommunicationError(f"Boogey {label} timed out") from err
+        except asyncio.CancelledError:
+            self._needs_disconnect = True
+            raise
 
     async def set_power(self, on: bool) -> None:
-        await self._write_packet("POWER_ON" if on else "POWER_OFF", power_packet(on))
+        async def operation(client: BleakClient, deadline: float) -> None:
+            await self._send_system(client, 0x11 if on else 0x10, deadline)
+
+        await self._run_transaction("POWER_ON" if on else "POWER_OFF", operation)
 
     async def set_rgb_enabled(self, *, channel: int, on: bool) -> None:
-        action = rgb_enable_action(channel, on)
-        await self._write_packet(
-            f"RGB_{'ON' if on else 'OFF'} ch={channel} action=0x{action:02X}",
-            rgb_enable_packet(channel, on),
-        )
+        async def operation(client: BleakClient, deadline: float) -> None:
+            await self._send_system(client, rgb_enable_action(channel, on), deadline)
+
+        await self._run_transaction(f"RGB enable={on} ch={channel}", operation)
 
     async def set_rgb(
         self,
@@ -439,49 +513,10 @@ class BoogeyClient:
         effect: int = 1,
         speed: int = 0,
     ) -> None:
-        await self._write_packet(
-            f"RGB ch={channel} rgb=({red},{green},{blue}) bri={brightness} effect={effect} speed={speed}",
-            rgb_packet(
-                channel=channel,
-                red=red,
-                green=green,
-                blue=blue,
-                brightness=brightness,
-                effect=effect,
-                speed=speed,
-            ),
+        await self.update_rgb_transaction(
+            channel=channel, red=red, green=green, blue=blue,
+            brightness=brightness, effect=effect, speed=speed,
         )
-
-    async def _run_transaction(
-        self, label: str, steps: list[tuple[str, bytes]]
-    ) -> None:
-        """Bound queueing and every packet; the coordinator owns cancellation."""
-        started = time.monotonic()
-        try:
-            async with asyncio.timeout(OPERATION_TIMEOUT_SECONDS):
-                async with self._operation_lock:
-                    _LOGGER.debug(
-                        "Boogey transaction start label=%s steps=%s", label, len(steps)
-                    )
-                    for index, (step_label, packet) in enumerate(steps):
-                        await self._write_packet(step_label, packet)
-                        if index < len(steps) - 1:
-                            await asyncio.sleep(INTER_PACKET_DELAY_SECONDS)
-            _LOGGER.debug(
-                "Boogey transaction complete label=%s elapsed=%.2fs",
-                label,
-                time.monotonic() - started,
-            )
-        except (TimeoutError, BleakError, OSError) as err:
-            self._needs_disconnect = True
-            raise BoogeyCommunicationError(
-                f"Boogey transaction failed: {label}: {err}"
-            ) from err
-        except asyncio.CancelledError:
-            # A partially written transaction must not keep using a session
-            # with uncertain transport state. The next operation reconnects.
-            self._needs_disconnect = True
-            raise
 
     async def turn_on_transaction(
         self,
@@ -496,46 +531,30 @@ class BoogeyClient:
         zone_1_on: bool = False,
         zone_2_on: bool = False,
     ) -> None:
-        """Wake, explicitly enable, and program a target as one operation."""
-        state_args = {
-            "red": red,
-            "green": green,
-            "blue": blue,
-            "brightness": brightness,
-            "effect": effect,
-            "speed": speed,
-        }
+        packet = rgb_packet(
+            channel=channel, red=red, green=green, blue=blue,
+            brightness=brightness, effect=effect, speed=speed,
+        )
 
-        if channel == 0:
-            # Use the controller's native All-enable and All-RGB commands. The
-            # processing delay between them is essential; a GATT response is
-            # not proof that the controller has processed the prior command.
-            steps = [
-                ("POWER_ON", power_packet(True)),
-                ("RGB_ON ch=0 action=0x41", rgb_enable_packet(0, True)),
-                ("RGB ch=0 normalized all state", rgb_packet(channel=0, **state_args)),
-            ]
-        else:
-            # Power ON restores the controller's persistent enable bits. Set
-            # both bits to HA's intended state before programming the target,
-            # so waking Passenger cannot unexpectedly resurrect Driver.
-            steps = [
-                ("POWER_ON", power_packet(True)),
-                (
-                    f"RGB_{'ON' if zone_1_on else 'OFF'} ch=1 action=0x{rgb_enable_action(1, zone_1_on):02X}",
-                    rgb_enable_packet(1, zone_1_on),
-                ),
-                (
-                    f"RGB_{'ON' if zone_2_on else 'OFF'} ch=2 action=0x{rgb_enable_action(2, zone_2_on):02X}",
-                    rgb_enable_packet(2, zone_2_on),
-                ),
-                (
-                    f"RGB ch={channel} normalized state",
-                    rgb_packet(channel=channel, **state_args),
-                ),
-            ]
+        async def operation(client: BleakClient, deadline: float) -> None:
+            if self._master_power is not True:
+                # Wake restores stored enable bits. Reassert the sibling's
+                # intended state so only the requested zones stay lit.
+                await self._send_system(client, 0x11, deadline)
+                await asyncio.sleep(INTER_PACKET_DELAY_SECONDS)
+                if channel in (1, 2):
+                    sibling = 2 if channel == 1 else 1
+                    sibling_on = zone_2_on if sibling == 2 else zone_1_on
+                    await self._send_system(
+                        client, rgb_enable_action(sibling, sibling_on), deadline
+                    )
+                    await asyncio.sleep(INTER_PACKET_DELAY_SECONDS)
+            await self._send_system(client, rgb_enable_action(channel, True), deadline)
+            if self._rgb_packets.get(channel) != packet:
+                await asyncio.sleep(INTER_PACKET_DELAY_SECONDS)
+                await self._send_rgb(client, channel, packet, deadline)
 
-        await self._run_transaction(f"TURN_ON ch={channel}", steps)
+        await self._run_transaction(f"TURN_ON ch={channel}", operation)
 
     async def update_rgb_transaction(
         self,
@@ -548,45 +567,23 @@ class BoogeyClient:
         effect: int = 1,
         speed: int = 0,
     ) -> None:
-        """Program an already-enabled target with one serialized RGB packet."""
-        await self._run_transaction(
-            f"UPDATE_RGB ch={channel}",
-            [
-                (
-                    f"RGB ch={channel} state update",
-                    rgb_packet(
-                        channel=channel,
-                        red=red,
-                        green=green,
-                        blue=blue,
-                        brightness=brightness,
-                        effect=effect,
-                        speed=speed,
-                    ),
-                )
-            ],
+        packet = rgb_packet(
+            channel=channel, red=red, green=green, blue=blue,
+            brightness=brightness, effect=effect, speed=speed,
         )
 
-    async def turn_off_transaction(self, *, channel: int) -> None:
-        """Disable one zone, or deterministically shut down the controller."""
-        if channel == 0:
-            steps = [
-                # Put the native All-OFF command first. Even if a later cleanup
-                # command is lost, the first accepted command darkens both zones.
-                ("RGB_OFF ch=0 action=0x40", rgb_enable_packet(0, False)),
-                ("RGB_OFF ch=1 action=0x20", rgb_enable_packet(1, False)),
-                ("RGB_OFF ch=2 action=0x30", rgb_enable_packet(2, False)),
-                ("POWER_OFF", power_packet(False)),
-            ]
-            label = "SHUTDOWN_ALL"
-        else:
-            action = rgb_enable_action(channel, False)
-            steps = [
-                (
-                    f"RGB_OFF ch={channel} action=0x{action:02X}",
-                    rgb_enable_packet(channel, False),
-                ),
-            ]
-            label = f"TURN_OFF ch={channel}"
+        async def operation(client: BleakClient, deadline: float) -> None:
+            await self._send_rgb(client, channel, packet, deadline)
 
-        await self._run_transaction(label, steps)
+        await self._run_transaction(f"UPDATE_RGB ch={channel}", operation)
+
+    async def turn_off_transaction(self, *, channel: int) -> None:
+        async def operation(client: BleakClient, deadline: float) -> None:
+            try:
+                await self._send_system(client, rgb_enable_action(channel, False), deadline)
+            except BoogeyCommandRejected:
+                if channel != 0:
+                    raise
+                await self._send_system(client, 0x10, deadline)
+
+        await self._run_transaction(f"TURN_OFF ch={channel}", operation)

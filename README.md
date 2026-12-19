@@ -148,6 +148,12 @@ claiming to have read the controller.
 
 ---
 
+## Version 1.1.7
+
+Power and zone actions wait for a controller acknowledgment. Warm ON avoids
+unnecessary writes, All OFF uses the native command, and RGB frames are sent in
+20-byte chunks. See the [release notes](RELEASE_NOTES_v1.1.7.md).
+
 ## Version 1.1.6
 
 Gives cold Bluetooth commands up to 45 seconds across discovery, connection,
