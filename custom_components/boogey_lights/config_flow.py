@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 import voluptuous as vol
 
@@ -8,16 +9,20 @@ from homeassistant import config_entries
 from homeassistant.components import bluetooth
 from homeassistant.const import CONF_NAME
 from homeassistant.core import callback
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
 from .boogey import BoogeyClient, BoogeyCommunicationError, BoogeyConnectionError
 from .const import (
     CONF_ADDRESS,
+    CONF_CLEAR_CONTROLLER_PASSWORD,
+    CONF_CONTROLLER_PASSWORD,
     CONF_DEVICE_NAME,
     CONF_SELECTION,
     CONF_SKIP_CONNECTION_TEST,
     CONF_WHITE_OUTPUTS,
     CONF_ZONE_1_NAME,
     CONF_ZONE_2_NAME,
+    CONTROLLER_PASSWORD_PATTERN,
     DEFAULT_NAME,
     DEFAULT_ZONE_1_NAME,
     DEFAULT_ZONE_2_NAME,
@@ -27,6 +32,7 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 MANUAL = "manual"
+PASSWORD_INPUT = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
 
 class BoogeyLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -109,9 +115,14 @@ class BoogeyLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         values = user_input or {}
         if user_input is not None:
-            if not (self._manual_setup and user_input.get(CONF_SKIP_CONNECTION_TEST)):
+            password = user_input.get(CONF_CONTROLLER_PASSWORD) or None
+            if password and not re.fullmatch(CONTROLLER_PASSWORD_PATTERN, password):
+                errors[CONF_CONTROLLER_PASSWORD] = "invalid_controller_password"
+            elif not (self._manual_setup and user_input.get(CONF_SKIP_CONNECTION_TEST)):
                 try:
-                    await BoogeyClient(self.hass, self._pending_address).async_test_connection()
+                    await BoogeyClient(
+                        self.hass, self._pending_address, password=password
+                    ).async_test_connection()
                 except BoogeyConnectionError as err:
                     _LOGGER.debug("Boogey setup connection test failed: %s", err)
                     errors["base"] = f"connection_{err.stage}"
@@ -122,6 +133,7 @@ class BoogeyLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 name = user_input[CONF_NAME]
                 return self.async_create_entry(
                     title=name,
+                    options={CONF_CONTROLLER_PASSWORD: password} if password else {},
                     data={
                         CONF_NAME: name,
                         CONF_ADDRESS: self._pending_address,
@@ -140,6 +152,7 @@ class BoogeyLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_ZONE_2_NAME, default=values.get(CONF_ZONE_2_NAME, DEFAULT_ZONE_2_NAME)
             ): str,
         }
+        fields[vol.Optional(CONF_CONTROLLER_PASSWORD)] = PASSWORD_INPUT
         if self._manual_setup:
             fields[vol.Optional(CONF_SKIP_CONNECTION_TEST, default=False)] = bool
         return self.async_show_form(step_id="options", data_schema=vol.Schema(fields), errors=errors)
@@ -147,14 +160,30 @@ class BoogeyLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 class BoogeyLightsOptionsFlow(config_entries.OptionsFlowWithReload):
     async def async_step_init(self, user_input=None):
+        errors: dict[str, str] = {}
+        options = dict(self.config_entry.options)
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
-        return self.async_show_form(
-            step_id="init",
-            data_schema=vol.Schema({
-                vol.Required(
-                    CONF_WHITE_OUTPUTS,
-                    default=self.config_entry.options.get(CONF_WHITE_OUTPUTS, False),
-                ): bool,
-            }),
-        )
+            password = user_input.get(CONF_CONTROLLER_PASSWORD)
+            clear = user_input.get(CONF_CLEAR_CONTROLLER_PASSWORD)
+            if password and clear:
+                errors["base"] = "password_conflict"
+            elif password and not re.fullmatch(CONTROLLER_PASSWORD_PATTERN, password):
+                errors[CONF_CONTROLLER_PASSWORD] = "invalid_controller_password"
+            else:
+                options[CONF_WHITE_OUTPUTS] = user_input[CONF_WHITE_OUTPUTS]
+                if clear:
+                    options.pop(CONF_CONTROLLER_PASSWORD, None)
+                elif password:
+                    options[CONF_CONTROLLER_PASSWORD] = password
+                return self.async_create_entry(data=options)
+
+        fields = {
+            vol.Required(
+                CONF_WHITE_OUTPUTS,
+                default=(user_input or options).get(CONF_WHITE_OUTPUTS, False),
+            ): bool,
+            vol.Optional(CONF_CONTROLLER_PASSWORD): PASSWORD_INPUT,
+        }
+        if options.get(CONF_CONTROLLER_PASSWORD):
+            fields[vol.Optional(CONF_CLEAR_CONTROLLER_PASSWORD, default=False)] = bool
+        return self.async_show_form(step_id="init", data_schema=vol.Schema(fields), errors=errors)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -14,7 +15,10 @@ from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import CMD_RGB, CMD_SYSTEM, CMD_WHITE, HEADER, NOTIFY_UUID, SERVICE_UUID, TAIL, WRITE_UUID
+from .const import (
+    CMD_PASSWORD, CMD_RGB, CMD_SYSTEM, CMD_WHITE, CONTROLLER_PASSWORD_PATTERN,
+    HEADER, NOTIFY_UUID, SERVICE_UUID, TAIL, WRITE_UUID,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -173,10 +177,15 @@ class BoogeyClient:
     System and RGB commands complete on a controller notification.
     """
 
-    def __init__(self, hass: HomeAssistant, address: str, *, white_outputs: bool = False) -> None:
+    def __init__(
+        self, hass: HomeAssistant, address: str, *,
+        white_outputs: bool = False, password: str | None = None,
+    ) -> None:
         self.hass = hass
         self.address = address
         self.white_outputs = white_outputs
+        self._password = password
+        self._password_rejected = False
         self._lock = asyncio.Lock()
         self._client: BleakClient | None = None
         self._idle_disconnect_task: asyncio.Task | None = None
@@ -282,6 +291,10 @@ class BoogeyClient:
             self._discover_after = time.monotonic()
 
     async def _ensure_connected(self, deadline: float | None = None) -> BleakClient:
+        if self._password_rejected:
+            raise BoogeyConnectionError(
+                "password_rejected", "The controller rejected the saved password. Update it in integration options."
+            )
         if deadline is None:
             deadline = time.monotonic() + COLD_CONNECT_TIMEOUT_SECONDS
         if self._needs_disconnect:
@@ -332,8 +345,13 @@ class BoogeyClient:
 
                 stage = "notify"
                 await client.start_notify(NOTIFY_UUID, receive_notification)
+                if self._password:
+                    stage = "password_unconfirmed"
+                    await self._authenticate(client, deadline)
         except (TimeoutError, BleakError, OSError) as err:
             self._discover_after = time.monotonic()
+            if stage == "password_unconfirmed":
+                raise BoogeyConnectionError(stage, "Controller password was not confirmed") from None
             raise BoogeyConnectionError(
                 stage, f"Boogey {stage} failed for {self.address} via {source}: {err}"
             ) from err
@@ -347,6 +365,24 @@ class BoogeyClient:
             time.monotonic() - start,
         )
         return client
+
+    async def _authenticate(self, client: BleakClient, deadline: float) -> None:
+        password = self._password
+        if password is None or not re.fullmatch(CONTROLLER_PASSWORD_PATTERN, password):
+            self._password_rejected = True
+            raise BoogeyConnectionError("password_rejected", "Enter the four-digit controller password")
+        packet = build_packet(CMD_PASSWORD, bytes(4) + password.encode("ascii"))
+        try:
+            await self._send(client, "controller authentication", packet, deadline)
+        except BoogeyCommandRejected:
+            self._password_rejected = True
+            raise BoogeyConnectionError(
+                "password_rejected", "The controller rejected the saved password. Update it in integration options."
+            ) from None
+        except (BoogeyCommunicationError, BleakError, OSError, TimeoutError):
+            raise BoogeyConnectionError(
+                "password_unconfirmed", "Controller password was not confirmed"
+            ) from None
 
     def _reset_protocol_state(self) -> None:
         self._master_power = None
@@ -438,12 +474,13 @@ class BoogeyClient:
         # reconnect after a timeout before issuing another command.
         reply = None
         command = packet[5]
-        if command in (CMD_SYSTEM, CMD_RGB):
+        if command in (CMD_SYSTEM, CMD_RGB, CMD_PASSWORD):
             reply = asyncio.get_running_loop().create_future()
             self._reply = (command, reply)
-        _LOGGER.debug(
-            "Boogey TX address=%s label=%s packet=%s", self.address, label, hexstr(packet)
-        )
+        if command != CMD_PASSWORD:
+            _LOGGER.debug(
+                "Boogey TX address=%s label=%s packet=%s", self.address, label, hexstr(packet)
+            )
         try:
             async with asyncio.timeout_at(deadline):
                 for offset in range(0, len(packet), GATT_CHUNK_SIZE):
@@ -508,10 +545,11 @@ class BoogeyClient:
                             raise
                         except (BoogeyCommunicationError, BleakError, OSError, TimeoutError) as err:
                             if isinstance(err, BoogeyConnectionError) and err.stage in (
-                                "discovery", "characteristics"
+                                "discovery", "characteristics", "password_rejected", "password_unconfirmed"
                             ):
-                                if err.stage == "characteristics":
-                                    await self._disconnect(deadline, reason="unexpected_characteristics")
+                                if self._needs_disconnect:
+                                    with contextlib.suppress(BoogeyCommunicationError):
+                                        await self._disconnect(deadline, reason=err.stage)
                                 raise
                             last_error = err
                             self._discover_after = time.monotonic()

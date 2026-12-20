@@ -18,12 +18,13 @@
       },
       "options": {
         "title": "Name your Boogey Lights zones",
-        "description": "Name the three light entities. The connection test verifies the controller without changing any lights.",
+        "description": "Name the three light entities. The connection test verifies the controller without changing any lights. If your controller is password protected, enter the four-digit password you set in the Boogey Lights app.",
         "data": {
           "name": "Name",
           "zone_1_name": "Zone 1 name",
           "zone_2_name": "Zone 2 name",
-          "skip_connection_test": "Skip the connection test (controller is offline)"
+          "skip_connection_test": "Skip the connection test (controller is offline)",
+          "controller_password": "Controller password (optional)"
         }
       }
     },
@@ -32,7 +33,10 @@
       "connection_connect": "Home Assistant found the controller but could not connect. Disconnect the phone app if it is connected and try again.",
       "connection_characteristics": "The device did not expose the expected Boogey Lights GEN2 Bluetooth characteristics. Verify the selected controller.",
       "connection_notify": "Home Assistant connected but could not enable controller notifications. Try again.",
-      "connection_failed": "The connection test could not be completed. Try again."
+      "connection_failed": "The connection test could not be completed. Try again.",
+      "connection_password_rejected": "The controller rejected the password. Check the four digits and try again.",
+      "connection_password_unconfirmed": "Home Assistant could not confirm the controller password. Check the Bluetooth connection and try again.",
+      "invalid_controller_password": "Enter exactly four digits."
     },
     "abort": {
       "already_configured": "This Boogey Lights controller is already configured."
@@ -43,10 +47,16 @@
       "init": {
         "title": "Boogey Lights options",
         "data": {
-          "white_outputs": "Enable dedicated white outputs"
+          "white_outputs": "Enable dedicated white outputs",
+          "controller_password": "New controller password in Home Assistant",
+          "clear_controller_password": "Forget the saved controller password"
         },
-        "description": "Enable this only after confirming dedicated white outputs are wired. Normal OFF will also turn off the white outputs. Turn white outputs off before disabling this option."
+        "description": "Enable this only after confirming dedicated white outputs are wired. Normal OFF will also turn off the white outputs. Turn white outputs off before disabling this option. Use the password already set in the Boogey Lights app. Leave the field blank to keep a saved password."
       }
+    },
+    "error": {
+      "password_conflict": "Enter a replacement password or choose to forget it.",
+      "invalid_controller_password": "Enter exactly four digits."
     }
   },
   "services": {

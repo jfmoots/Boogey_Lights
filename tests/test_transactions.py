@@ -83,7 +83,8 @@ class _FakeBleakClient:
         self.writes: list[bytes] = []
         self.results: list[int | None] = []
         self.rgb_results: list[int | None] = []
-        self._rgb_partial = False
+        self.password_results: list[int | None] = []
+        self._split_command: int | None = None
         characteristics = {
             boogey.WRITE_UUID: types.SimpleNamespace(properties=["write"]),
             boogey.NOTIFY_UUID: types.SimpleNamespace(properties=["notify"]),
@@ -99,12 +100,12 @@ class _FakeBleakClient:
         assert uuid == WRITE_UUID and response
         self.writes.append(data)
         await asyncio.sleep(0)
-        if self._rgb_partial:
-            self._rgb_partial = False
-            cmd = boogey.CMD_RGB
-            outcomes = self.rgb_results
-        elif data.startswith(HEADER) and data[5] == boogey.CMD_RGB:
-            self._rgb_partial = True
+        if self._split_command is not None:
+            cmd = self._split_command
+            self._split_command = None
+            outcomes = self.rgb_results if cmd == boogey.CMD_RGB else self.password_results
+        elif data.startswith(HEADER) and data[5] in (boogey.CMD_RGB, boogey.CMD_PASSWORD):
+            self._split_command = data[5]
             return
         elif data.startswith(HEADER) and data[5] == boogey.CMD_SYSTEM:
             cmd = boogey.CMD_SYSTEM
@@ -452,6 +453,54 @@ class ColdConnectTests(unittest.IsolatedAsyncioTestCase):
                 await self.client.async_test_connection()
         self.assertEqual(raised.exception.stage, "characteristics")
         self.assertEqual(link.disconnect_calls, 1)
+
+
+class PasswordTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.client = BoogeyClient(_FakeHass(), "test-controller", password="5678")
+        self.addAsyncCleanup(self.client.async_close)
+        self.link = _FakeBleakClient()
+
+    async def test_setup_authenticates_without_sending_a_light_command_or_logging_password(self):
+        with (
+            patch.object(bluetooth, "async_ble_device_from_address", return_value=object()),
+            patch.object(boogey, "establish_connection", new=AsyncMock(return_value=self.link)),
+            self.assertLogs(boogey.__name__, level="DEBUG") as logs,
+        ):
+            await self.client.async_test_connection()
+        self.assertEqual([len(chunk) for chunk in self.link.writes], [20, 2])
+        self.assertEqual(self.link.writes[0][5], boogey.CMD_PASSWORD)
+        self.assertEqual(self.link.writes[0][7:15], bytes(4) + b"5678")
+        self.assertEqual(self.link.disconnect_calls, 1)
+        self.assertNotIn("5678", "\n".join(logs.output))
+        self.assertNotIn("35 36 37 38", "\n".join(logs.output))
+
+    async def test_rejected_password_blocks_commands_and_subsequent_attempts(self):
+        self.link.password_results = [0]
+        with (
+            patch.object(bluetooth, "async_ble_device_from_address", return_value=object()),
+            patch.object(boogey, "establish_connection", new=AsyncMock(return_value=self.link)) as connect,
+        ):
+            for _ in range(2):
+                with self.assertRaises(boogey.BoogeyConnectionError) as caught:
+                    await self.client.turn_off_transaction(channel=1)
+                self.assertEqual(caught.exception.stage, "password_rejected")
+        connect.assert_awaited_once()
+        self.assertEqual([len(chunk) for chunk in self.link.writes], [20, 2])
+        self.assertEqual(self.link.writes[0][5], boogey.CMD_PASSWORD)
+        self.assertEqual(self.link.disconnect_calls, 1)
+
+    async def test_password_transport_errors_do_not_leak_backend_write_details(self):
+        with (
+            patch.object(bluetooth, "async_ble_device_from_address", return_value=object()),
+            patch.object(boogey, "establish_connection", new=AsyncMock(return_value=self.link)),
+            patch.object(self.link, "write_gatt_char", side_effect=OSError("failed to send 5678")),
+        ):
+            with self.assertRaises(boogey.BoogeyConnectionError) as caught:
+                await self.client.async_test_connection()
+        self.assertEqual(caught.exception.stage, "password_unconfirmed")
+        self.assertNotIn("5678", str(caught.exception))
+        self.assertTrue(caught.exception.__suppress_context__)
 
 
 if __name__ == "__main__":

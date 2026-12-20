@@ -7,6 +7,9 @@ CONF_ZONE_2_NAME = "zone_2_name"
 CONF_DEVICE_NAME = "device_name"
 CONF_SELECTION = "selection"
 CONF_SKIP_CONNECTION_TEST = "skip_connection_test"
+CONF_CONTROLLER_PASSWORD = "controller_password"
+CONF_CLEAR_CONTROLLER_PASSWORD = "clear_controller_password"
+CONTROLLER_PASSWORD_PATTERN = r"[0-9]{4}"
 CONF_WHITE_OUTPUTS = "white_outputs"
 
 DEFAULT_NAME = "Boogey Lights"
@@ -23,6 +26,7 @@ TAIL = bytes.fromhex("71 21")
 CMD_RGB = 0x01
 CMD_WHITE = 0x02
 CMD_SYSTEM = 0x12
+CMD_PASSWORD = 0x13
 
 CONTROL_LEVEL_MAX = 9
 

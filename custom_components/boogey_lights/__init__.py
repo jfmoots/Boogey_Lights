@@ -4,7 +4,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .boogey import BoogeyClient
-from .const import CONF_ADDRESS, CONF_WHITE_OUTPUTS, DOMAIN
+from .const import CONF_ADDRESS, CONF_CONTROLLER_PASSWORD, CONF_WHITE_OUTPUTS, DOMAIN
 
 PLATFORMS = ["light"]
 
@@ -19,7 +19,9 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
     client = BoogeyClient(
-        hass, entry.data[CONF_ADDRESS], white_outputs=entry.options.get(CONF_WHITE_OUTPUTS, False)
+        hass, entry.data[CONF_ADDRESS],
+        white_outputs=entry.options.get(CONF_WHITE_OUTPUTS, False),
+        password=entry.options.get(CONF_CONTROLLER_PASSWORD),
     )
     hass.data[DOMAIN][entry.entry_id] = client
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

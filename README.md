@@ -148,6 +148,15 @@ claiming to have read the controller.
 
 ---
 
+## Controller password
+
+If you set a four-digit GEN2 controller password in the Boogey Lights app,
+enter it during setup or in the integration options. Home Assistant stores it
+with the integration options and signs in before sending light commands on
+each new connection. Leave the replacement field blank to keep the saved
+password, or choose **Forget the saved controller password** to clear it from
+Home Assistant. Password changes on the device itself are made in the vendor app.
+
 ## Version 1.1.9
 
 Setup verifies the GEN2 Bluetooth characteristics and notification subscription
