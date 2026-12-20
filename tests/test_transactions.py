@@ -5,6 +5,7 @@ import sys
 import time
 import types
 import unittest
+from unittest.mock import AsyncMock, patch
 
 
 # The packet/transaction layer has very small HA and BLE import surfaces. Stub
@@ -46,6 +47,10 @@ light_component.ColorMode = types.SimpleNamespace(RGB="rgb")
 light_component.LightEntity = type("LightEntity", (), {})
 light_component.LightEntityFeature = types.SimpleNamespace(EFFECT=1)
 bluetooth.async_last_service_info = lambda *args, **kwargs: None
+bluetooth.async_ble_device_from_address = lambda *args, **kwargs: None
+bluetooth.async_clear_advertisement_history = lambda *args, **kwargs: None
+bluetooth.async_process_advertisements = None
+bluetooth.BluetoothScanningMode = types.SimpleNamespace(ACTIVE="active")
 components.bluetooth = bluetooth
 sys.modules.setdefault("homeassistant", homeassistant)
 sys.modules.setdefault("homeassistant.components", components)
@@ -79,6 +84,12 @@ class _FakeBleakClient:
         self.results: list[int | None] = []
         self.rgb_results: list[int | None] = []
         self._rgb_partial = False
+        characteristics = {
+            boogey.WRITE_UUID: types.SimpleNamespace(properties=["write"]),
+            boogey.NOTIFY_UUID: types.SimpleNamespace(properties=["notify"]),
+        }
+        service = types.SimpleNamespace(get_characteristic=characteristics.get)
+        self.services = types.SimpleNamespace(get_service={boogey.SERVICE_UUID: service}.get)
 
     async def start_notify(self, uuid, callback) -> None:
         assert uuid == NOTIFY_UUID
@@ -365,7 +376,8 @@ class ConnectionAgeTests(unittest.IsolatedAsyncioTestCase):
         self.client._connected_monotonic = time.monotonic() - 61
 
         async def get_device(deadline: float):
-            return object()
+            self.assertIsNotNone(self.client._discover_after)
+            return object(), "proxy", -60
 
         async def connect(*args, **kwargs):
             return replacement
@@ -382,32 +394,64 @@ class ConnectionAgeTests(unittest.IsolatedAsyncioTestCase):
 
 class ColdConnectTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        self.original_poll_seconds = boogey.DISCOVERY_POLL_SECONDS
-        boogey.DISCOVERY_POLL_SECONDS = 0
         self.client = BoogeyClient(_FakeHass(), "test-controller")
+        self.addAsyncCleanup(self.client.async_close)
 
-    async def asyncTearDown(self) -> None:
-        boogey.DISCOVERY_POLL_SECONDS = self.original_poll_seconds
-        await self.client.async_close()
+    async def test_reconnect_ignores_cached_and_replayed_advertisements(self) -> None:
+        timestamp = time.monotonic()
+        stale = types.SimpleNamespace(time=timestamp - 1, device=object(), source="local", rssi=-80)
+        fresh = types.SimpleNamespace(time=timestamp + 1, device=object(), source="proxy", rssi=-60)
+        self.client._discover_after = timestamp
 
-    async def test_waits_for_fresh_advertisement(self) -> None:
-        expected_device = object()
-        discoveries = iter([None, None, expected_device])
-        bluetooth.async_ble_device_from_address = lambda *args, **kwargs: next(
-            discoveries
-        )
+        async def process(hass, callback, matcher, mode, timeout):
+            self.assertFalse(callback(stale))
+            self.assertTrue(callback(fresh))
+            self.assertEqual(matcher, {"address": "test-controller", "connectable": True})
+            return fresh
 
-        device = await self.client._get_ble_device(time.monotonic() + 1)
+        with (
+            patch.object(bluetooth, "async_last_service_info", return_value=stale),
+            patch.object(bluetooth, "async_process_advertisements", process),
+            patch.object(bluetooth, "async_clear_advertisement_history") as clear,
+        ):
+            result = await self.client._get_ble_device(timestamp + 5)
+        self.assertEqual(result, (fresh.device, "proxy", -60))
+        clear.assert_called_once_with(self.client.hass, self.client.address)
 
-        self.assertIs(device, expected_device)
+    async def test_reconnect_can_use_advertisement_seen_after_disconnect(self) -> None:
+        stamp = time.monotonic()
+        self.client._discover_after = stamp - 1
+        info = types.SimpleNamespace(time=stamp, device=object(), source="proxy", rssi=-50)
+        with patch.object(bluetooth, "async_last_service_info", return_value=info):
+            device, source, rssi = await self.client._get_ble_device(stamp + 1)
+        self.assertEqual((device, source, rssi), (info.device, "proxy", -50))
 
     async def test_discovery_wait_has_a_deadline(self) -> None:
-        bluetooth.async_ble_device_from_address = lambda *args, **kwargs: None
-
-        with self.assertRaisesRegex(
-            boogey.BoogeyCommunicationError, "did not advertise"
-        ):
+        with self.assertRaisesRegex(boogey.BoogeyConnectionError, "did not advertise"):
             await self.client._get_ble_device(time.monotonic())
+
+    async def test_test_connection_subscribes_and_disconnects_without_writes(self) -> None:
+        link = _FakeBleakClient()
+        with (
+            patch.object(bluetooth, "async_ble_device_from_address", return_value=object()),
+            patch.object(boogey, "establish_connection", return_value=link, new_callable=AsyncMock),
+        ):
+            await self.client.async_test_connection()
+        self.assertIsNotNone(link.notifications)
+        self.assertEqual(link.writes, [])
+        self.assertEqual(link.disconnect_calls, 1)
+
+    async def test_test_connection_rejects_wrong_device_and_disconnects(self) -> None:
+        link = _FakeBleakClient()
+        link.services = types.SimpleNamespace(get_service=lambda uuid: None)
+        with (
+            patch.object(bluetooth, "async_ble_device_from_address", return_value=object()),
+            patch.object(boogey, "establish_connection", return_value=link, new_callable=AsyncMock),
+        ):
+            with self.assertRaises(boogey.BoogeyConnectionError) as raised:
+                await self.client.async_test_connection()
+        self.assertEqual(raised.exception.stage, "characteristics")
+        self.assertEqual(link.disconnect_calls, 1)
 
 
 if __name__ == "__main__":

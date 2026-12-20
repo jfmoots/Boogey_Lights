@@ -37,7 +37,8 @@ class TransportFailures(unittest.IsolatedAsyncioTestCase):
         self.client._connected_monotonic = time.monotonic() - 181
 
         async def device(deadline):
-            return object()
+            self.assertIsNotNone(self.client._discover_after)
+            return object(), "proxy", -60
 
         async def connect(*args, **kwargs):
             raise support.bleak_exc.BleakError("proxy unreachable")
@@ -105,7 +106,8 @@ class TransportFailures(unittest.IsolatedAsyncioTestCase):
         )
 
         async def device(deadline):
-            return object()
+            self.assertIsNotNone(self.client._discover_after)
+            return object(), "proxy", -60
 
         async def connect(*args, **kwargs):
             return second

@@ -14,7 +14,7 @@ from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import CMD_RGB, CMD_SYSTEM, CMD_WHITE, HEADER, NOTIFY_UUID, TAIL, WRITE_UUID
+from .const import CMD_RGB, CMD_SYSTEM, CMD_WHITE, HEADER, NOTIFY_UUID, SERVICE_UUID, TAIL, WRITE_UUID
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,7 +37,6 @@ MAX_CONNECTION_AGE_SECONDS = 180.0
 COLD_CONNECT_TIMEOUT_SECONDS = 45.0
 OPERATION_TIMEOUT_SECONDS = 50.0
 DISCONNECT_TIMEOUT_SECONDS = 5.0
-DISCOVERY_POLL_SECONDS = 1.0
 WRITE_ATTEMPTS = 3
 GATT_CHUNK_SIZE = 20
 ACK_TIMEOUT_SECONDS = 5.0
@@ -152,6 +151,14 @@ class BoogeyCommunicationError(HomeAssistantError):
     """An expected transport failure that HA scripts may safely handle."""
 
 
+class BoogeyConnectionError(BoogeyCommunicationError):
+    """Connection failure with a stage suitable for the setup form."""
+
+    def __init__(self, stage: str, message: str) -> None:
+        super().__init__(message)
+        self.stage = stage
+
+
 class BoogeyCommandRejected(BoogeyCommunicationError):
     """The controller returned an unsuccessful command result."""
 
@@ -177,6 +184,7 @@ class BoogeyClient:
         self._last_write_monotonic: float = 0.0
         self._connected_monotonic: float = 0.0
         self._needs_disconnect = False
+        self._discover_after: float | None = None
         self._master_power: bool | None = None
         self._rgb_packets: dict[int, bytes] = {}
         self._notification_buffer = bytearray()
@@ -224,92 +232,112 @@ class BoogeyClient:
             self._idle_disconnect_task = None
         await self._disconnect()
 
-    async def _get_ble_device(self, deadline: float):
-        """Wait, within the operation deadline, for a connectable BLEDevice."""
-        waiting_logged = False
-        while True:
-            ble_device = bluetooth.async_ble_device_from_address(
-                self.hass,
-                self.address,
-                connectable=True,
-            )
-            if ble_device is not None:
-                if waiting_logged:
-                    _LOGGER.info(
-                        "Boogey advertisement rediscovered for %s", self.address
-                    )
-                return ble_device
+    async def async_test_connection(self) -> None:
+        """Verify the controller is reachable without sending light commands."""
+        try:
+            await self._ensure_connected()
+        except BaseException:
+            with contextlib.suppress(BoogeyCommunicationError):
+                await self.async_close()
+            raise
+        await self.async_close()
 
+    async def _get_ble_device(self, deadline: float):
+        """Resolve the route, waiting for a new advertisement when reconnecting."""
+        fresh_after = self._discover_after
+        info = bluetooth.async_last_service_info(self.hass, self.address, connectable=True)
+        if info is not None and (fresh_after is None or info.time >= fresh_after):
+            return info.device, info.source, info.rssi
+        if fresh_after is None:
+            device = bluetooth.async_ble_device_from_address(
+                self.hass, self.address, connectable=True
+            )
+            if device is not None:
+                return device, None, None
+
+        _LOGGER.info("Boogey %s waiting for a %sconnectable advertisement",
+                     self.address, "fresh " if fresh_after is not None else "")
+        # Identical payloads are normally suppressed by HA's callback matcher.
+        bluetooth.async_clear_advertisement_history(self.hass, self.address)
+        try:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise BoogeyCommunicationError(
-                    f"Boogey controller {self.address} did not advertise through a connectable "
-                    f"Home Assistant Bluetooth adapter/proxy within "
-                    f"{COLD_CONNECT_TIMEOUT_SECONDS:.0f} seconds"
-                )
+                raise TimeoutError
+            info = await bluetooth.async_process_advertisements(
+                self.hass,
+                lambda info: fresh_after is None or info.time >= fresh_after,
+                {"address": self.address, "connectable": True},
+                bluetooth.BluetoothScanningMode.ACTIVE,
+                remaining,
+            )
+        except TimeoutError as err:
+            raise BoogeyConnectionError(
+                "discovery", f"Boogey controller {self.address} did not advertise through "
+                "a connectable Home Assistant Bluetooth adapter or proxy in time"
+            ) from err
+        return info.device, info.source, info.rssi
 
-            if not waiting_logged:
-                _LOGGER.info(
-                    "Boogey %s is not in the connectable-device cache; waiting for an advertisement",
-                    self.address,
-                )
-                waiting_logged = True
-            await asyncio.sleep(min(DISCOVERY_POLL_SECONDS, remaining))
+    def _on_disconnected(self, client: BleakClient) -> None:
+        if self._client is client:
+            self._discover_after = time.monotonic()
 
     async def _ensure_connected(self, deadline: float | None = None) -> BleakClient:
         if deadline is None:
             deadline = time.monotonic() + COLD_CONNECT_TIMEOUT_SECONDS
         if self._needs_disconnect:
             await self._disconnect(deadline, reason="uncertain_previous_operation")
-        if self._client is not None and self._client.is_connected:
-            connection_age = time.monotonic() - self._connected_monotonic
-            if connection_age < MAX_CONNECTION_AGE_SECONDS:
-                _LOGGER.debug(
-                    "Boogey %s reusing existing BLE connection age=%.1fs",
-                    self.address,
-                    connection_age,
-                )
-                return self._client
-            _LOGGER.info(
-                "Boogey %s refreshing BLE connection after %.1fs",
-                self.address,
-                connection_age,
-            )
-            await self._disconnect(deadline, reason="maximum_age")
+        if self._client is not None:
+            if not self._client.is_connected:
+                if self._discover_after is None:
+                    self._discover_after = time.monotonic()
+            else:
+                connection_age = time.monotonic() - self._connected_monotonic
+                if connection_age < MAX_CONNECTION_AGE_SECONDS:
+                    _LOGGER.debug(
+                        "Boogey %s reusing existing BLE connection age=%.1fs",
+                        self.address, connection_age,
+                    )
+                    return self._client
+                await self._disconnect(deadline, reason="maximum_age")
 
-        ble_device = await self._get_ble_device(deadline)
-        info = bluetooth.async_last_service_info(
-            self.hass, self.address, connectable=True
-        )
-        _LOGGER.info(
-            "Boogey connect address=%s source=%s rssi=%s device=%s",
-            self.address,
-            getattr(info, "source", None),
-            getattr(info, "rssi", None),
-            ble_device,
-        )
+        ble_device, source, rssi = await self._get_ble_device(deadline)
+        _LOGGER.info("Boogey connect address=%s source=%s rssi=%s", self.address, source, rssi)
         start = time.monotonic()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise BoogeyCommunicationError(
-                f"Boogey cold-connect deadline expired for {self.address}"
-            )
+        stage = "connect"
         try:
-            async with asyncio.timeout(remaining):
-                client = await establish_connection(BleakClient, ble_device, self.address)
+            async with asyncio.timeout_at(deadline):
+                client = await establish_connection(
+                    BleakClient, ble_device, self.address,
+                    disconnected_callback=self._on_disconnected,
+                    max_attempts=1,
+                )
                 self._client = client
                 self._needs_disconnect = True
                 self._reset_protocol_state()
+                stage = "characteristics"
+                service = client.services.get_service(SERVICE_UUID)
+                write = service.get_characteristic(WRITE_UUID) if service else None
+                notify = service.get_characteristic(NOTIFY_UUID) if service else None
+                if (
+                    write is None or "write" not in write.properties or notify is None
+                    or not {"notify", "indicate"}.intersection(notify.properties)
+                ):
+                    raise BoogeyConnectionError(
+                        stage, "The connected device does not expose the expected Boogey GEN2 characteristics"
+                    )
 
                 def receive_notification(_sender, data: bytearray) -> None:
                     if self._client is client:
                         self._receive_notification(data)
 
+                stage = "notify"
                 await client.start_notify(NOTIFY_UUID, receive_notification)
-        except TimeoutError as err:
-            raise BoogeyCommunicationError(
-                f"Boogey controller {self.address} did not connect and subscribe within the cold-connect window"
+        except (TimeoutError, BleakError, OSError) as err:
+            self._discover_after = time.monotonic()
+            raise BoogeyConnectionError(
+                stage, f"Boogey {stage} failed for {self.address} via {source}: {err}"
             ) from err
+        self._discover_after = None
         self._needs_disconnect = False
         self._connected_monotonic = time.monotonic()
         self._schedule_idle_disconnect()
@@ -356,6 +384,7 @@ class BoogeyClient:
         self._needs_disconnect = True
         self._reset_protocol_state()
         if client is not None and client.is_connected:
+            self._discover_after = time.monotonic()
             try:
                 remaining = DISCONNECT_TIMEOUT_SECONDS
                 if deadline is not None:
@@ -470,11 +499,22 @@ class BoogeyClient:
                             )
                             await operation(client, deadline)
                             return
+                        except asyncio.CancelledError:
+                            self._discover_after = time.monotonic()
+                            self._needs_disconnect = True
+                            raise
                         except BoogeyCommandRejected:
                             self._reset_protocol_state()
                             raise
                         except (BoogeyCommunicationError, BleakError, OSError, TimeoutError) as err:
+                            if isinstance(err, BoogeyConnectionError) and err.stage in (
+                                "discovery", "characteristics"
+                            ):
+                                if err.stage == "characteristics":
+                                    await self._disconnect(deadline, reason="unexpected_characteristics")
+                                raise
                             last_error = err
+                            self._discover_after = time.monotonic()
                             self._needs_disconnect = True
                             _LOGGER.warning(
                                 "Boogey %s attempt %s failed: %s", label, attempt, err
@@ -487,11 +527,7 @@ class BoogeyClient:
                         f"Boogey {label} failed: {last_error}"
                     ) from last_error
         except TimeoutError as err:
-            self._needs_disconnect = True
             raise BoogeyCommunicationError(f"Boogey {label} timed out") from err
-        except asyncio.CancelledError:
-            self._needs_disconnect = True
-            raise
 
     async def set_power(self, on: bool) -> None:
         async def operation(client: BleakClient, deadline: float) -> None:

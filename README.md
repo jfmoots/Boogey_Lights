@@ -148,6 +148,13 @@ claiming to have read the controller.
 
 ---
 
+## Version 1.1.9
+
+Setup verifies the GEN2 Bluetooth characteristics and notification subscription
+without sending light commands. Manual setup can skip the test for an offline
+controller. Reconnects wait for a fresh connectable advertisement and log the
+candidate adapter or proxy and failed connection stage.
+
 ## Version 1.1.8
 
 RGB acknowledgments, effect speed, custom color rotation, and opt-in white

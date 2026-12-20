@@ -18,15 +18,22 @@
       },
       "options": {
         "title": "Name your Boogey Lights zones",
-        "description": "These names become the three Home Assistant light entities.",
+        "description": "Name the three light entities. The connection test verifies the controller without changing any lights.",
         "data": {
           "name": "Name",
           "zone_1_name": "Zone 1 name",
-          "zone_2_name": "Zone 2 name"
+          "zone_2_name": "Zone 2 name",
+          "skip_connection_test": "Skip the connection test (controller is offline)"
         }
       }
     },
-    "error": {},
+    "error": {
+      "connection_discovery": "A connectable Bluetooth adapter or proxy did not see the controller. Check its power and range and try again.",
+      "connection_connect": "Home Assistant found the controller but could not connect. Disconnect the phone app if it is connected and try again.",
+      "connection_characteristics": "The device did not expose the expected Boogey Lights GEN2 Bluetooth characteristics. Verify the selected controller.",
+      "connection_notify": "Home Assistant connected but could not enable controller notifications. Try again.",
+      "connection_failed": "The connection test could not be completed. Try again."
+    },
     "abort": {
       "already_configured": "This Boogey Lights controller is already configured."
     }
