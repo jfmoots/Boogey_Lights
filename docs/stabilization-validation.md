@@ -1,10 +1,21 @@
-# Stabilization candidate: installation and hardware validation
+# Shutdown package: installation and hardware validation
+
+This optional guide applies to the current v1.1.10 integration and the shipped
+Mooterhome recovery example. The failure-containment work introduced in 1.1.5
+was published with v1.1.6. This is a validation procedure, not a record that a
+full-evening hardware acceptance test has passed. See the [current guide](../README.md)
+and [release history](../CHANGELOG.md).
+
+The example requires Mooterhome-specific Holiday helpers and entity IDs. On
+another installation, adapt every referenced helper, light, and script before
+installing it. Use the integration's two individual zone entities for confirmation;
+light groups do not forward these custom attributes.
 
 ## Installation
 
 1. Preserve the existing `custom_components/boogey_lights` directory and the
    Holiday participant script outside HA's included package directories.
-2. Install this candidate's integration files. Add
+2. Install the current release's integration files. Add
    `examples/mooterhome_boogey_shutdown.yaml` as a package only on the Mooterhome
    installation (the entity names in the example are installation-specific).
 3. In `mooterhome_holiday_participants_all_off`, replace only the Boogey branch
@@ -26,7 +37,10 @@
 
 ## Supervised test
 
-- Observe the physical lights; HA only knows successfully sent commands.
+- Observe the physical lights; HA records commanded RGB state. Current releases
+  wait for power/zone and RGB acknowledgments, which confirm acceptance rather
+  than physical light output. Dedicated white actions are not tracked in the RGB
+  entities' state or confirmation attributes.
 - Start Halloween Classic. Confirm both sides alternate orange/purple and
   Courtesy still suppresses Driver when enabled.
 - Observe at least two three-minute connection refreshes. Retain the HA Core log
@@ -41,9 +55,9 @@
   while a scene is active. Do not alter a shared Bluetooth proxy that other
   essential devices rely on. Confirm the scene continues after expected errors,
   confirmation becomes false, and later phases recover after reachability returns.
-- Repeat shutdown with an unreachable controller. Within roughly three minutes on v1.1.6
-  (three bounded commands plus short waits), HA should post one persistent
-  notification. Restore reachability and rerun the shutdown script; successful
+- Repeat shutdown with an unreachable controller. With the current 50-second
+  operation limit, three bounded commands plus short waits should produce one
+  persistent notification within roughly three minutes. Restore reachability and rerun the shutdown script; successful
   recovery should dismiss it. This is an HA notification, not a phone push.
 - Test reopening a show during recovery: the old recovery must stop issuing
   additional OFF commands. An already-started bounded OFF may finish; subsequent

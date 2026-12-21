@@ -1,5 +1,7 @@
 # Boogey Lights 1.1.5 — Failure containment
 
+> Historical release notes. Later versions may supersede this behavior. See the [current guide](README.md) and [release history](CHANGELOG.md).
+
 This stabilization release keeps the five-minute idle timeout, three-minute
 connection-age refresh, and 30-second cold-connect limit unchanged. It addresses
 what happens when Bluetooth fails rather than selecting another connection policy.

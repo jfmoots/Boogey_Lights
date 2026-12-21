@@ -1,5 +1,7 @@
 # Boogey Lights v1.1.1 — Controller Pacing and Unambiguous Zone State
 
+> Historical release notes. Later versions may supersede this behavior. See the [current guide](README.md) and [release history](CHANGELOG.md).
+
 This release follows physical-controller testing of v1.1.0. BLE write responses
 arrived successfully, but the controller sometimes failed to process later
 commands in a rapid multi-packet operation.

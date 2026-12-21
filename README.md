@@ -1,27 +1,76 @@
-# Boogey Lights Home Assistant Integration
+# Boogey Lights for Home Assistant
 
-Native Home Assistant integration for Boogey Lights GEN2 Bluetooth RGB controllers.
-
-Control your Boogey Lights directly from Home Assistant and Apple Home without relying on the Boogey mobile application.
+Local Bluetooth control for Boogey Lights GEN2 controllers, with independent RGB zones, built-in effects, custom color rotations, and optional dedicated white-output control.
 
 ![Boogey Lights](assets/logo.png)
 
----
+## Current status
 
-## Features
+The latest published release is **v1.1.10**, matching the integration manifest. It adds optional four-digit controller-password support. Recent releases also add acknowledged RGB commands, effect speed and color rotation actions, and connection validation during setup.
 
-### Lighting Control
+This is a custom integration tested with a GEN2 dual-zone RGB underglow installation and the Dual Zone HD RF Wireless + Bluetooth Combo Controller. Other GEN2 models and dedicated white-output wiring need validation on the target hardware.
 
-- RGB color control
-- Brightness control
-- On/Off control
-- Driver Side zone control
-- Passenger Side zone control
-- All Zones control
+Home Assistant reports **commanded RGB state**, not measured light output. Controller acknowledgments confirm command acceptance; changes made with the vendor app or RF remote are not read back into Home Assistant. See [state and diagnostics](#state-and-diagnostics) before using entity state to confirm shutdown.
 
-### Effects
+- [Release history](CHANGELOG.md)
+- [Shutdown package and hardware validation](docs/stabilization-validation.md)
+- [Development and automated checks](docs/development.md)
+- [Report an issue](https://github.com/jfmoots/Boogey_Lights/issues)
 
-Supported Boogey lighting effects:
+## Installation and updates
+
+### HACS custom repository
+
+1. In HACS, open **Custom repositories**.
+2. Add `https://github.com/jfmoots/Boogey_Lights` with category **Integration**.
+3. Download **Boogey Lights**.
+4. Restart Home Assistant, then follow [setup](#setup).
+
+This repository includes HACS metadata. Adding it as a custom repository does not require it to be listed in the default catalog.
+
+### Manual installation
+
+Copy the entire `custom_components/boogey_lights` folder from the desired release into:
+
+```text
+config/custom_components/boogey_lights/
+```
+
+Restart Home Assistant, then follow setup. For updates, replace that folder with the new release's copy and restart Home Assistant. Reloading YAML alone does not load Python integration changes.
+
+## Setup
+
+Home Assistant needs a working, connectable Bluetooth adapter or Bluetooth proxy within range of the controller.
+
+1. Open **Settings → Devices & services → Add integration → Boogey Lights**.
+2. Select a discovered controller, or choose **Enter address manually**.
+3. Set the integration and zone names. The defaults are **Passenger Side** for zone 1 and **Driver Side** for zone 2; choose names that match your wiring.
+4. If the controller has a four-digit password set in the vendor app, enter it.
+5. Complete the connection test. It checks the expected GEN2 characteristics, subscribes to notifications, and signs in if a password is provided, without changing the lights.
+
+Manual setup offers **Skip connection test** for an offline controller. Skipping validation creates the entry without confirming that the controller is reachable or compatible.
+
+### Controller password
+
+In **Configure** on the integration, enter a replacement four-digit password, leave the field blank to keep a saved password, or choose **Forget the saved controller password** to remove it from Home Assistant. Home Assistant stores the password in integration options and signs in on each new connection. Rejected credentials are reported without logging the password.
+
+Set or change the controller's own password in the Boogey Lights app. Clearing Home Assistant's saved copy does not remove the controller's password.
+
+## Light entities
+
+Each controller exposes three RGB light entities:
+
+| Entity | Target |
+| --- | --- |
+| Passenger Side (default name) | Zone 1 |
+| Driver Side (default name) | Zone 2 |
+| All | Both zones |
+
+Each supports power, brightness, RGB color, and effects. Entity IDs depend on your chosen names and Home Assistant's entity registry; replace example IDs with yours.
+
+**All** reports on only when both zones are commanded on. If one zone is on, All reports off. Use explicit `light.turn_on` and `light.turn_off` actions for bulk control rather than relying on an All toggle. For complete shutdown, target All once; parallel OFF calls to All and both zones are unnecessary.
+
+### Built-in effects
 
 - Steady
 - Single Color Strobe
@@ -31,163 +80,27 @@ Supported Boogey lighting effects:
 - 7 Color Breathing
 - 7 Color Morphing
 
-### Home Assistant Integration
-
-- Native Light entities
-- Bluetooth discovery
-- Config Flow setup
-- Warm BLE connection with automatic idle release
-- Fast command execution
-- Automatic reconnect handling
-- Automatic recovery from RGB-disabled controller states
-- Transactional controller operations
-- Shared All/Zone commanded-state synchronization
-- Bounded cold-connect advertisement recovery
-
-### Apple Home Support
-
-Compatible with Home Assistant's HomeKit Bridge.
-
-Control your Boogey Lights from:
-
-- Apple Home
-- Siri
-- Home Assistant dashboards
-- Home Assistant automations
-
----
-
-## Tested Hardware
-
-This integration was reverse engineered and validated using:
-
-- Boogey Lights GEN2 Bluetooth Controller
-- Dual-zone RGB underglow installation
-- Dual Zone HD RF Wireless + Bluetooth Combo Controller
-
-Other GEN2 controllers may also work.
-
----
-
-## Installation
-
-### Manual Installation
-
-Copy the integration folder into:
-
-```text
-config/custom_components/boogey_lights/
-```
-
-Restart Home Assistant.
-
-Navigate to:
-
-```text
-Settings → Devices & Services → Add Integration → Boogey Lights
-```
-
-Select the discovered controller and complete setup.
-
----
-
-## Entities
-
-The integration exposes three light entities:
-
-### Driver Side
-
-Independent control of the driver-side lighting zone.
-
-### Passenger Side
-
-Independent control of the passenger-side / front / rear lighting zone.
-
-### All Zones
-
-Controls both lighting zones simultaneously.
-
----
-
-## HomeKit
-
-When exposed through the Home Assistant HomeKit Bridge, Boogey Lights appear as standard HomeKit light accessories.
-
-Supported features include:
-
-- Power
-- Brightness
-- Color selection
-
-Effects remain available through Home Assistant.
-
----
-
-## Reverse Engineering Notes
-
-This integration was developed through protocol analysis of the Boogey Lights GEN2 Bluetooth controller.
-
-The following command families were decoded:
-
-| Command | Function |
-|---|---|
-| `0x10` | Power OFF |
-| `0x11` | Power ON |
-| `0x20` | Zone 1 RGB OFF |
-| `0x21` | Zone 1 RGB ON |
-| `0x30` | Zone 2 RGB OFF |
-| `0x31` | Zone 2 RGB ON |
-| `0x40` | All RGB OFF |
-| `0x41` | All RGB ON |
-
-The integration explicitly normalizes controller power and RGB-enable state on
-every ON operation. All OFF disables both zones and master power as one
-serialized transaction. The controller exposes no verified state telemetry, so
-Home Assistant reports the last successfully completed command rather than
-claiming to have read the controller.
-
----
-
-## Controller password
-
-If you set a four-digit GEN2 controller password in the Boogey Lights app,
-enter it during setup or in the integration options. Home Assistant stores it
-with the integration options and signs in before sending light commands on
-each new connection. Leave the replacement field blank to keep the saved
-password, or choose **Forget the saved controller password** to clear it from
-Home Assistant. Password changes on the device itself are made in the vendor app.
-
-## Version 1.1.9
-
-Setup verifies the GEN2 Bluetooth characteristics and notification subscription
-without sending light commands. Manual setup can skip the test for an offline
-controller. Reconnects wait for a fresh connectable advertisement and log the
-candidate adapter or proxy and failed connection stage.
-
-## Version 1.1.8
-
-RGB acknowledgments, effect speed, custom color rotation, and opt-in white
-controls. See the [release notes](RELEASE_NOTES_v1.1.8.md).
+Custom Color Rolling and Custom Color Breathing become selectable after a rotation palette has been configured for that entity.
 
 ## GEN2 color controls
 
-The controller acknowledges RGB commands. This confirms the command result.
-The integration retains commanded state, including effect speed and rotation
-colors, for subsequent operations.
+Use these actions in Home Assistant scripts or automations. Brightness in the custom actions uses **1–255**, RGB components use **0–255**, and speed and white mix use **0–9**.
 
-- `boogey_lights.set_effect_speed` sets an effect speed from 0 to 9. It stores
-  the speed for a zone that is off. Targeting All applies the speed to each
-  side with its own current colors.
-- `boogey_lights.set_color_rotation` sends two or three RGB triplets to the
-  controller. It supports **Custom Color Rolling** and **Custom Color
-  Breathing**. Set the light effect to **Steady** to leave rotation.
-- `boogey_lights.set_white_output` controls the controller's dedicated white
-  outputs with brightness and raw mix from 0 to 9. Enable **Dedicated white outputs** in
-  integration options only after confirming compatible wiring. Normal OFF
-  then disables both RGB and white outputs for the requested zone.
+### Effect speed
 
-Save repeatable custom palettes as Home Assistant scripts using the rotation
-action. For example, substitute your Boogey light entity in this action.
+`boogey_lights.set_effect_speed` updates an active zone's effect speed. For an off zone it saves the speed for the next ON. Targeting All updates each side while preserving its own colors.
+
+```yaml
+action: boogey_lights.set_effect_speed
+target:
+  entity_id: light.boogey_lights_all
+data:
+  speed: 4
+```
+
+### Custom color rotation
+
+`boogey_lights.set_color_rotation` runs a two- or three-color palette on the controller. It turns on the target zone(s). The mode defaults to **Custom Color Rolling**; **Custom Color Breathing** is also supported. Speed and brightness are optional and otherwise retain the entity's settings.
 
 ```yaml
 action: boogey_lights.set_color_rotation
@@ -202,148 +115,62 @@ data:
   brightness: 70
 ```
 
-## Version 1.1.7
+Choose **Steady** to leave rotation. Save repeatable palettes as Home Assistant scripts.
 
-Power and zone actions wait for a controller acknowledgment. Warm ON avoids
-unnecessary writes, All OFF uses the native command, and RGB frames are sent in
-20-byte chunks. See the [release notes](RELEASE_NOTES_v1.1.7.md).
+### Dedicated white outputs
 
-## Version 1.1.6
+Enable **Dedicated white outputs** in the integration's Configure options only after confirming compatible controller outputs and wiring. This option is disabled by default.
 
-Gives cold Bluetooth commands up to 45 seconds across discovery, connection,
-retries, and the first write. The complete operation has a 50-second limit,
-including queueing. Commands on an open connection complete as soon as
-their writes finish.
+`boogey_lights.set_white_output` controls dedicated outputs through an action; it does not create separate white light entities. The RGB entities and their confirmation attributes do not track white-output state.
 
-See [release notes](RELEASE_NOTES_v1.1.6.md).
-
----
-
-## Version 1.1.5
-
-Contains expected Bluetooth failures without aborting HA scripts, bounds complete
-operations, and commits color state only after successful writes. Adds command
-confirmation diagnostics and an optional verified-shutdown package for Mooterhome.
-Connection timing policy remains unchanged while collecting hardware evidence.
-
-See [release notes](RELEASE_NOTES_v1.1.5.md) and the
-[installation and validation guide](docs/stabilization-validation.md).
-
----
-
-## Version 1.1.4
-
-- Adds a three-minute maximum BLE connection lifetime in addition to the
-  five-minute idle timeout.
-- Refreshes the connection at the next command after that limit, even while an
-  active effect is continually sending color updates.
-- Serializes each zone's commanded-state decision with its controller
-  transaction, preventing simultaneous scene starts from disabling the zone
-  that completed first.
-- Preserves the warm connection across the two-minute holiday-light preflight
-  while preventing a busy show from holding one session indefinitely.
-
----
-
-## Version 1.1.3
-
-- Waits up to 30 seconds for an idle controller to advertise before failing a
-  cold-connect command.
-- Applies one bounded deadline across discovery, connection retries, and the
-  GATT write so Home Assistant calls cannot hang indefinitely.
-- Keeps successful sessions warm for five minutes, allowing a shortly-before-
-  dusk preflight to carry into scheduled lighting startup.
-- Retains automatic idle release to avoid the long-held-session controller
-  lockup addressed in version 1.1.2.
-
----
-
-## Version 1.1.2
-
-- Releases the BLE connection after 60 seconds without a command.
-- Resets the idle timer after each successful write so command bursts continue
-  using one warm connection.
-- Applies the same idle release to the best-effort startup preconnection.
-- Prevents an indefinitely held BLE session from wedging the controller until
-  its 12-volt supply is power-cycled.
-
----
-
-## Version 1.1.1
-
-- Adds a controller-processing pause between commands in multi-packet operations.
-- Uses native All ON/OFF commands before per-zone cleanup.
-- Normalizes both persistent zone-enable bits whenever either zone is awakened.
-- Sends steady-state color changes as one immediate RGB packet.
-- Defines All Zones as on only when both physical zones are commanded on.
-
----
-
-## Version 1.1.0
-
-- Serializes complete multi-packet operations so ON and OFF cannot interleave.
-- Explicitly wakes and enables the target on every ON command.
-- Rebuilds both persistent zone-enable states for All ON.
-- Performs Zone 1 OFF, Zone 2 OFF, All OFF, and Power OFF for All shutdown.
-- Synchronizes All, Driver, and Passenger commanded state after successful
-  operations.
-
----
-
-## Version 1.0.0
-
-### Major Milestones
-
-- Bluetooth protocol decoded
-- RGB control implemented
-- Effect support implemented
-- Zone control implemented
-- HomeKit compatibility verified
-- Controller recovery implemented
-- Persistent BLE connection implemented
-- Fast Apple Home response verified
-
-This release is considered production-ready for daily use.
-
----
-
-## Roadmap
-
-Future enhancements under consideration:
-
-- Effect speed control
-- Preset support
-- Scene support
-- RSSI diagnostics
-- Connection metrics
-- HACS publication
-
----
-
-## Branding Assets
-
-This package includes local integration artwork:
-
-- `custom_components/boogey_lights/icon.png`
-- `custom_components/boogey_lights/logo.png`
-- `assets/icon.png`
-- `assets/logo.png`
-- `assets/brand_mockup.png`
-
-A Home Assistant Brands-compatible folder is also included under:
-
-```text
-brands/custom_integrations/boogey_lights/
+```yaml
+action: boogey_lights.set_white_output
+target:
+  entity_id: light.boogey_lights_all
+data:
+  enabled: true
+  brightness: 128
+  mix: 5
 ```
 
----
+Use `enabled: false` to disable white output. The default brightness is 128 and default raw mix is 5; mix is not a calibrated color temperature. With this option enabled, normal light OFF also disables the corresponding dedicated white output.
 
-## Acknowledgements
+## State and diagnostics
 
-Special thanks to the Home Assistant community and the reverse-engineering tools that made protocol analysis possible.
+The three entities share one commanded-state model. Successful RGB operations update the affected zones together. Home Assistant restores remembered RGB settings after restart, with command confirmation initially false.
 
----
+| Attribute | Meaning |
+| --- | --- |
+| `command_confirmed` | Confirmation for the zone's commanded RGB state; All requires both zones. False initially and after relevant failures. Does not measure light output or track white actions. |
+| `last_transport_error` | Most recently recorded coordinator communication error, shared across the controller's RGB entities. |
+| `last_successful_command` | Unix timestamp of the last successful RGB/power operation recorded by the coordinator, shared across entities. |
+| `effect_speed` | Remembered speed, 0–9. |
+| `rotation_colors` | Remembered custom RGB palette. |
 
-**Boogey Lights v1.0.0 — Protocol Conquered**
+Current power/zone and RGB commands wait for controller acknowledgments. Warm ON avoids redundant master-power and unchanged RGB writes. All OFF uses the native All RGB OFF command, with master-power OFF as a fallback if the controller explicitly rejects it. This supersedes the longer shutdown sequences described in early release notes.
 
-All your base are belong to us.
+Bluetooth sessions are reused while warm, released after five idle minutes, and refreshed on the next command after three minutes of connection age. Reconnects wait for a fresh connectable advertisement. The cold-command budget is 45 seconds; a complete operation, including queueing, is bounded to 50 seconds. A cold call can therefore take substantially longer than a warm call.
+
+For troubleshooting, enable integration logging:
+
+```yaml
+logger:
+  logs:
+    custom_components.boogey_lights: info
+```
+
+Logs identify connection stages, reconnect reasons, and candidate adapter/proxy information. A candidate source is diagnostic context, not a guarantee of the final connection route. When reporting an issue, include the integration and Home Assistant versions, controller model, Bluetooth setup, action that failed, and relevant logs.
+
+## Apple Home
+
+Expose the light entities through Home Assistant's **HomeKit Bridge** for Apple Home and Siri power, brightness, and color control. Effects and controller-specific actions remain available in Home Assistant.
+
+## Shutdown automation and validation
+
+The optional [Mooterhome shutdown package](examples/mooterhome_boogey_shutdown.yaml) retries OFF up to three times, checks both zone entities and command confirmation, and creates a persistent Home Assistant notification when confirmation fails.
+
+It contains installation-specific entity IDs and Holiday helpers. Follow the [adaptation and validation guide](docs/stabilization-validation.md) before installing it. Confirmation is not proof of physical darkness; observe the lights during hardware acceptance testing.
+
+## Branding
+
+Artwork is included under `assets/`, `custom_components/boogey_lights/`, and `brands/custom_integrations/boogey_lights/`.

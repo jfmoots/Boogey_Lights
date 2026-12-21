@@ -1,5 +1,7 @@
 # Boogey Lights v1.1.0 — Deterministic Controller State
 
+> Historical release notes. Later versions may supersede this behavior. See the [current guide](README.md) and [release history](CHANGELOG.md).
+
 This release replaces three isolated optimistic entity states with one shared
 controller model and makes multi-packet controller operations transactional.
 

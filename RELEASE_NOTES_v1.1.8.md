@@ -1,5 +1,7 @@
 # Boogey Lights 1.1.8
 
+> Historical release notes. Later versions may supersede this behavior. See the [current guide](README.md) and [release history](CHANGELOG.md).
+
 - Wait for a GEN2 controller acknowledgment on RGB writes. Failed or missing replies are reported to Home Assistant.
 - Add `boogey_lights.set_effect_speed` on the controller's 0–9 scale. An off zone stores its setting for the next ON.
 - Add `boogey_lights.set_color_rotation` for controller-run Rolling and Breathing with two or three RGB colors.

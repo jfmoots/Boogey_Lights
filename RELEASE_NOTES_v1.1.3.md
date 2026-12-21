@@ -1,5 +1,7 @@
 # Boogey Lights 1.1.3
 
+> Historical release notes. Later versions may supersede this behavior. See the [current guide](README.md) and [release history](CHANGELOG.md).
+
 This release hardens the first command after an idle BLE release.
 
 - Waits up to 30 seconds for a fresh connectable advertisement instead of

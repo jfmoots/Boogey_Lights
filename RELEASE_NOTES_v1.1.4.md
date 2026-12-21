@@ -1,5 +1,7 @@
 # Boogey Lights 1.1.4
 
+> Historical release notes. Later versions may supersede this behavior. See the [current guide](README.md) and [release history](CHANGELOG.md).
+
 This release prevents an active lighting effect from keeping one Bluetooth
 session alive indefinitely.
 

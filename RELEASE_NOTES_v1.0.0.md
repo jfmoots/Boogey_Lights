@@ -1,5 +1,7 @@
 # Boogey Lights v1.0.0 — Protocol Conquered
 
+> Historical release notes. Later versions may supersede this behavior. See the [current guide](README.md) and [release history](CHANGELOG.md).
+
 The first production-ready release of the Boogey Lights Home Assistant Integration.
 
 What began as an investigation into a Boogey Lights GEN2 Bluetooth controller evolved into a complete native Home Assistant integration featuring discovery, configuration, RGB control, effects, HomeKit support, controller recovery, persistent BLE connectivity, and integration artwork.

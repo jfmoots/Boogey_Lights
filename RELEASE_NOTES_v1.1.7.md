@@ -1,5 +1,7 @@
 # Boogey Lights 1.1.7
 
+> Historical release notes. Later versions may supersede this behavior. See the [current guide](README.md) and [release history](CHANGELOG.md).
+
 - Wait for a GEN2 controller acknowledgment before reporting a successful power or zone command. Retry a missing acknowledgment on a fresh Bluetooth connection.
 - Use the native All Zones OFF command. Fall back to master power off if the controller explicitly rejects it.
 - Avoid re-sending master power or unchanged RGB settings during a warm ON. On wake, restore the other zone's intended state.
